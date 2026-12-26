@@ -19,7 +19,13 @@ from . import logger
 
 
 class TaskBuffer:
-    """按 task_id 分组缓冲，支持跨 session 轮转出队。"""
+    """按 task_id 分组缓冲，支持跨 session 轮转出队。
+
+    中间预览任务（is_partial）只用于展示，可随时丢弃：
+    - 同一 session 只保留最新一个待处理的预览任务
+    - 有正式任务待处理时，丢弃过时的预览任务
+    - 出队时正式任务优先于预览任务，避免预览拖慢最终结果
+    """
     def __init__(self, state: WorkerState):
         self.state = state
         self._buffers: OrderedDict[str, deque] = OrderedDict()
@@ -31,18 +37,42 @@ class TaskBuffer:
         if tid not in self._buffers:
             self._buffers[tid] = deque()
             self.state.get_session(tid, task.socket_id, task.type)
-        self._buffers[tid].append(task)
+        buf = self._buffers[tid]
+
+        if task.is_partial:
+            # 已有正式任务待处理，说明该预览快照已过时，直接丢弃
+            if any(not t.is_partial for t in buf):
+                return
+            # 同一 session 只保留最新一个待处理的预览任务
+            buf.clear()
+            buf.append(task)
+        else:
+            # 正式任务到来：丢弃过时的中间预览任务
+            if any(t.is_partial for t in buf):
+                buf.clear()
+            buf.append(task)
 
     def pop(self):
-        """取出最新 session 的下一个任务。没有待处理任务时返回 None。"""
+        """取出下一个待处理任务。没有待处理任务时返回 None。
+
+        正式任务优先于中间预览任务；同级任务中优先取最新 session。
+        """
         if not self._buffers:
             return None
 
-        tid, buf = next(reversed(self._buffers.items()))
+        chosen_tid = None
+        for tid, buf in reversed(self._buffers.items()):
+            if buf and not buf[0].is_partial:
+                chosen_tid = tid
+                break
+        if chosen_tid is None:
+            chosen_tid = next(reversed(self._buffers.keys()))
+
+        buf = self._buffers[chosen_tid]
         task = buf.popleft()
 
         if not buf:
-            del self._buffers[tid]
+            del self._buffers[chosen_tid]
 
         return task
 
@@ -133,6 +163,10 @@ class TaskHandler:
 
     def handle_audio_task(self, task):
         """处理音频识别任务。"""
+        # 中间预览任务：设备较慢时跳过，优先保证最终结果的延迟
+        if task.is_partial and not self.pipeline.should_run_partial(task):
+            logger.debug(f"跳过中间预览任务（预计耗时过长），任务ID: {task.task_id[:8]}")
+            return
         result = self.pipeline.process(task)
         self.queue_out.put(result)
         if result.is_final:

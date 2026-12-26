@@ -137,6 +137,26 @@ class ResultProcessor:
 
         return f'    模型结果{role_label}：{result_text}{speed_label}'
     
+    def _correct_preview_text(self, text: str) -> str:
+        """对中间识别结果做轻量修正（繁体转换、热词、规则），仅供状态 Toast 预览显示"""
+        if not text:
+            return ''
+        if Config.traditional_convert:
+            try:
+                text = zhconv_convert(text, Config.traditional_locale)
+            except Exception as e:
+                logger.debug(f"中间结果繁体转换失败: {e}")
+        if Config.hot:
+            try:
+                text = self.hotword.get_phoneme_corrector().correct(text, k=0).text
+            except Exception as e:
+                logger.debug(f"中间结果热词修正失败: {e}")
+        try:
+            text = self.hotword.get_rule_corrector().substitute(text)
+        except Exception as e:
+            logger.debug(f"中间结果规则替换失败: {e}")
+        return text
+
     def _log_modifier_key_state(self) -> None:
         """
         检测并记录当前按下的所有键
@@ -157,10 +177,13 @@ class ResultProcessor:
             logger.debug(f"检测按键状态失败: {e}")
     
     async def start(self) -> None:
-        """开启工作循环（含自动重联）"""
+        """开启工作循环（含自动重联；密钥鉴权失败时直接停止重连）"""
         while not self._exit_event.is_set():
-            # 1. 尝试连接，失败则重试
+            # 1. 尝试连接，失败则重试；密钥校验失败则不再重连
             if not await self.ws.connect():
+                if getattr(self.ws, 'auth_failed', False):
+                    self._cleanup()
+                    break
                 await asyncio.sleep(2)
                 continue
 
@@ -176,6 +199,9 @@ class ResultProcessor:
 
             console.print(f'[bold red]已断开服务端连接[/bold red]\n')
             self._cleanup()
+
+            if getattr(self.ws, 'auth_failed', False):
+                break
             
 
     async def _handle_message(self, message: Optional[RecognitionMessage]) -> None:
@@ -189,17 +215,29 @@ class ResultProcessor:
         original_text = text  # 保存原始识别结果
         delay = message.time_complete - message.time_submit
 
-        if message.is_final:
-            logger.info(f"收到最终识别结果: {text}, 时延: {delay:.2f}s")
-        else:
+        # 中间结果（实时预览 / 长音频的中间片段）：只更新状态 Toast，不参与最终输出
+        if not message.is_final:
             logger.debug(
-                f"接收到识别结果，文本: {text[:50]}{'...' if len(text) > 50 else ''}, "
+                f"接收到{'中间预览' if message.is_partial else '中间'}识别结果，"
+                f"文本: {text[:50]}{'...' if len(text) > 50 else ''}, "
                 f"时延: {delay:.2f}s"
             )
-
-        # 如果非最终结果，继续等待
-        if not message.is_final:
+            if text:
+                self.app.status_toast.update_partial(self._correct_preview_text(text))
             return
+
+        logger.info(f"收到最终识别结果: {text}, 时延: {delay:.2f}s")
+
+        # 取出本次录音开始时采集的焦点输入框上下文快照（光标前/选中/光标后）
+        input_ctx = self.state.pop_input_context(message.task_id)
+        mid_sentence_strip = bool(
+            getattr(Config, 'auto_input_context_strip_mid_punc', True)
+            and input_ctx is not None
+            and input_ctx.is_mid_sentence
+        )
+
+        # 最终识别文本先显示到状态 Toast（后续修正、润色会继续更新）
+        self.app.status_toast.show_recognized(original_text)
 
         # 繁体转换
         if Config.traditional_convert:
@@ -214,12 +252,15 @@ class ResultProcessor:
         if Config.hot:
             text = correction_result.text
 
-        # 2. 去掉末尾符号
-        text = TextOutput.strip_punc(text)
+        # 2. 去掉末尾符号（句中插入/替换时强制去掉末尾句号/逗号）
+        text = TextOutput.strip_punc(text, force_strip=mid_sentence_strip)
 
         # 3. 正则替换
         text = self.hotword.get_rule_corrector().substitute(text)
         hotword_elapsed = time.monotonic() - hotword_start
+
+        # 修正后的文本同步到状态 Toast
+        self.app.status_toast.show_recognized(text)
 
         # 保存最近一次识别结果
         self.state.last_recognition_text = text
@@ -271,15 +312,39 @@ class ResultProcessor:
         # LLM 处理和输出
         llm_result = None
         if Config.llm_enabled:
-            llm_result = await self.app.llm.process_and_output(
-                text,
-                paste=paste,
-                matched_hotwords=potential_hotwords  # 传递上下文热词给 LLM
-            )
+            # 预先检测角色，决定状态 Toast 如何配合润色过程展示
+            role_config, _ = self.app.llm.detect_role(text)
+            if role_config and role_config.output_mode == 'toast':
+                # 润色结果由角色 Toast 流式展示，关闭输入状态 Toast 避免重复显示
+                self.app.status_toast.close()
+                llm_result = await self.app.llm.process_and_output(
+                    text,
+                    paste=paste,
+                    matched_hotwords=potential_hotwords,  # 传递上下文热词给 LLM
+                    input_context=input_ctx,
+                )
+            else:
+                if role_config:
+                    # 进入润色阶段：状态 Toast 随流式润色结果实时更新
+                    self.app.status_toast.start_polishing()
+                llm_result = await self.app.llm.process_and_output(
+                    text,
+                    paste=paste,
+                    matched_hotwords=potential_hotwords,
+                    stream_callback=self.app.status_toast.append_polish if role_config else None,
+                    input_context=input_ctx,
+                )
+                # 展示最终结果（未匹配角色时即识别结果本身）
+                final_text = llm_result.result if llm_result and llm_result.result else ''
+                if final_text:
+                    self.app.status_toast.finish(final_text)
+                else:
+                    self.app.status_toast.close()
         else:
             await self.output.output(text, paste=paste)
             self.state.set_output_text(text)
             broadcast_output_udp(text)
+            self.app.status_toast.finish(text)
 
         # 保存录音与写入 md 文件
         file_audio = None
@@ -312,6 +377,11 @@ class ResultProcessor:
     
     def _cleanup(self) -> None:
         """清理资源"""
+        # 连接断开时关闭状态 Toast，避免停留在“正在聆听/识别”状态
+        try:
+            self.app.status_toast.close()
+        except Exception:
+            pass
         if self.state.websocket is not None:
             try:
                 if self.state.websocket.closed:

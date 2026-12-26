@@ -12,7 +12,7 @@ from core.tools.asyncio_to_thread import to_thread
 logger = logging.getLogger(__name__)
 
 
-async def handle_toast_mode(handler, text: str, role_config=None, matched_hotwords=None, content=None) -> tuple:
+async def handle_toast_mode(handler, text: str, role_config=None, matched_hotwords=None, content=None, input_context=None) -> tuple:
     """Toast 浮动窗口模式"""
     from core.ui.toast import ToastMessageManager, ToastMessage
     # 兼容性检测
@@ -61,7 +61,7 @@ async def handle_toast_mode(handler, text: str, role_config=None, matched_hotwor
 
         # 流式调用 LLM
         polished_text, token_count, gen_time = await to_thread(
-            handler.process, role_config, content, matched_hotwords, stream_toast_chunk
+            handler.process, role_config, content, matched_hotwords, stream_toast_chunk, input_context
         )
 
         if handler.monitor.should_stop():

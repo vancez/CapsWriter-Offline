@@ -28,6 +28,7 @@ class Task:
         time_start: 录音/音频开始时间戳
         time_submit: 任务提交时间戳
         samplerate: 采样率，默认 16000 Hz
+        is_partial: 是否为实时中间预览片段（只做预览解码，不写入会话累积结果）
     """
     type: str
     data: bytes
@@ -42,6 +43,7 @@ class Task:
     language: str = 'auto'
     samplerate: int = 16000
     command: str = ''           # 特殊命令，如 'gpu_boost' / 'gpu_unboost'
+    is_partial: bool = False    # 是否为实时中间预览片段
 
 
 @dataclass
@@ -66,6 +68,7 @@ class Result:
         timestamps: 字级时间戳列表（秒）
         
         is_final: 是否已完成所有片段识别
+        is_partial: 是否为实时中间预览结果（不写入会话累积结果）
     """
     task_id: str
     socket_id: str
@@ -75,16 +78,17 @@ class Result:
     time_start: float = 0.0
     time_submit: float = 0.0
     time_complete: float = 0.0
-    
+
     # 主要输出（简单文本拼接）
     text: str = ''
-    
+
     # 精确输出（时间戳拼接）
     text_accu: str = ''
     tokens: List[str] = field(default_factory=list)
     timestamps: List[float] = field(default_factory=list)
-    
+
     is_final: bool = False
+    is_partial: bool = False     # 是否为实时中间预览结果
 
 @dataclass
 class RecognitionSession:

@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import uuid
 from typing import TYPE_CHECKING, Optional
 
@@ -21,6 +20,9 @@ from core.client.state import console
 from core.client.audio.file_manager import AudioFileManager
 from core.client.connection import WebSocketManager
 from core.protocol import AudioMessage
+from core.transport import AUDIO_FORMAT_PCM_S16LE, float32_to_pcm16_bytes
+from core.tools.audio_mute import mute_other_audio, restore_other_audio
+from core.tools.input_context import InputBoxContext, capture_input_context_async
 from . import logger
 
 if TYPE_CHECKING:
@@ -53,6 +55,131 @@ class AudioRecorder:
         self._start_time: float = 0.0
         self._duration: float = 0.0
         self._cache: list = []
+        self._listening_shown: bool = False   # 本次录音是否已显示“正在聆听”状态 Toast
+        self._muted: bool = False             # 本次聆听是否已静音其他软件的声音
+        self._ctx_task: Optional[asyncio.Task] = None
+        self._input_ctx: Optional[InputBoxContext] = None
+        self._session_context: str = Config.context
+        self._context_ready: bool = False
+
+    def _start_context_capture(self) -> None:
+        """按下录音键时立即异步采集焦点输入框内容与光标（与 0.3s 阈值并行，零感知延迟）"""
+        need_text = bool(getattr(Config, 'auto_input_context', False))
+        need_caret = bool(getattr(Config, 'status_toast', False))
+        if not need_text and not need_caret:
+            return
+
+        max_before = max(int(getattr(Config, 'auto_input_context_before', 150)), 400)
+        max_selected = max(int(getattr(Config, 'auto_input_context_selected', 100)), 400)
+        max_after = max(int(getattr(Config, 'auto_input_context_after', 100)), 300)
+        blacklist = getattr(Config, 'auto_input_context_blacklist', None)
+
+        self._ctx_task = asyncio.create_task(
+            capture_input_context_async(
+                need_caret=need_caret,
+                need_text=need_text,
+                max_before=max_before,
+                max_selected=max_selected,
+                max_after=max_after,
+                blacklist=blacklist,
+                timeout=0.15,
+            )
+        )
+
+    @staticmethod
+    def _merge_asr_context(manual_context: str, input_ctx: Optional[InputBoxContext]) -> str:
+        """合并手动上下文与本次焦点输入框上下文（不修改 Config.context）"""
+        manual = (manual_context or '').strip()
+        if not getattr(Config, 'auto_input_context', False) or input_ctx is None:
+            return manual
+
+        auto_part = input_ctx.format_for_asr(
+            max_before=int(getattr(Config, 'auto_input_context_before', 150)),
+            max_selected=int(getattr(Config, 'auto_input_context_selected', 100)),
+            max_after=int(getattr(Config, 'auto_input_context_after', 100)),
+        )
+        if not auto_part:
+            return manual
+        if manual:
+            return f'{manual}\n{auto_part}'
+        return auto_part
+
+    async def _ensure_session_context(self) -> None:
+        """确保本次录音会话的输入框快照与合并上下文已就绪"""
+        if self._context_ready:
+            return
+        self._context_ready = True
+
+        snapshot: Optional[InputBoxContext] = None
+        if self._ctx_task is not None:
+            try:
+                snapshot = await asyncio.wait_for(self._ctx_task, timeout=0.18)
+            except Exception as e:
+                logger.debug(f"异步采集输入框上下文未完成: {e}")
+                if not self._ctx_task.done():
+                    self._ctx_task.cancel()
+            finally:
+                self._ctx_task = None
+
+        # Chromium 首次唤醒无障碍树时第一次查询可能返回空；经过 0.3s 阈值后再补采一次
+        need_text = bool(getattr(Config, 'auto_input_context', False))
+        need_caret = bool(getattr(Config, 'status_toast', False))
+        if (need_caret or need_text) and (
+            snapshot is None
+            or (need_caret and snapshot.caret_rect is None and not snapshot.has_text)
+        ):
+            try:
+                max_before = max(int(getattr(Config, 'auto_input_context_before', 150)), 400)
+                max_selected = max(int(getattr(Config, 'auto_input_context_selected', 100)), 400)
+                max_after = max(int(getattr(Config, 'auto_input_context_after', 100)), 300)
+                blacklist = getattr(Config, 'auto_input_context_blacklist', None)
+                retry_ctx = await asyncio.wait_for(
+                    capture_input_context_async(
+                        need_caret=need_caret,
+                        need_text=need_text,
+                        max_before=max_before,
+                        max_selected=max_selected,
+                        max_after=max_after,
+                        blacklist=blacklist,
+                        timeout=0.12,
+                    ),
+                    timeout=0.15,
+                )
+                if retry_ctx and (retry_ctx.caret_rect or retry_ctx.has_text):
+                    snapshot = retry_ctx
+            except Exception as e:
+                logger.debug(f"补采输入框上下文失败: {e}")
+
+        self._input_ctx = snapshot
+        if snapshot is not None:
+            self.state.register_input_context(self.task_id, snapshot)
+            if snapshot.has_text:
+                logger.debug(
+                    f"已采集输入框上下文 [source={snapshot.source}, proc={snapshot.process_name}, "
+                    f"before={len(snapshot.text_before)}, sel={len(snapshot.selected_text)}, "
+                    f"after={len(snapshot.text_after)}, caret={snapshot.caret_rect}]"
+                )
+        self._session_context = self._merge_asr_context(Config.context, snapshot)
+
+    def _start_mute(self) -> None:
+        """聆听开始：按配置静音其他软件的声音"""
+        if self._muted or not getattr(Config, 'mute_other_audio', False):
+            return
+        try:
+            if mute_other_audio():
+                self._muted = True
+        except Exception as e:
+            logger.debug(f"静音其他软件声音失败: {e}")
+
+    def _stop_mute(self) -> None:
+        """停止聆听：恢复被静音的其他软件声音"""
+        if not self._muted:
+            return
+        self._muted = False
+        try:
+            restore_other_audio()
+        except Exception as e:
+            logger.debug(f"恢复其他软件声音失败: {e}")
 
     @property
     def state(self) -> ClientState:
@@ -87,6 +214,7 @@ class AudioRecorder:
         并发送到服务端进行识别。
         """
         try:
+            self._stop_mute()
             # 生成唯一任务 ID
             self.task_id = str(uuid.uuid1())
             logger.debug(f"创建录音任务，任务ID: {self.task_id}")
@@ -94,6 +222,11 @@ class AudioRecorder:
             self._start_time = 0.0
             self._duration = 0.0
             self._cache = []
+            self._listening_shown = False
+            self._ctx_task = None
+            self._input_ctx = None
+            self._session_context = Config.context
+            self._context_ready = False
             
             # 音频文件管理
             file_path = None
@@ -107,12 +240,16 @@ class AudioRecorder:
                 if task['type'] == 'begin':
                     self._start_time = task['time']
                     logger.debug(f"录音开始，时间戳: {self._start_time}")
+                    self._start_context_capture()
                     
                 elif task['type'] == 'data':
                     # 在阈值之前积攒音频数据
                     if task['time'] - self._start_time < Config.threshold:
                         self._cache.append(task['data'])
                         continue
+
+                    # 超过阈值，收集本次会话的输入框快照与合并上下文
+                    await self._ensure_session_context()
                     
                     # 创建音频文件
                     if Config.save_audio and self._file_manager and file_path is None:
@@ -135,23 +272,36 @@ class AudioRecorder:
                     if Config.save_audio and self._file_manager:
                         self._file_manager.write(data)
                     
-                    # 发送音频数据用于识别
+                    # 发送音频数据用于识别（降采样至 16kHz 单声道并转为 int16 PCM 二进制帧）
                     message = AudioMessage(
                         task_id=self.task_id,
                         source='mic',
-                        data=base64.b64encode(
-                            np.mean(data[::3], axis=1).tobytes()
-                        ).decode('utf-8'),
+                        data='',
+                        audio_bytes=float32_to_pcm16_bytes(np.mean(data[::3], axis=1)),
+                        audio_format=AUDIO_FORMAT_PCM_S16LE,
                         is_final=False,
                         time_start=self._start_time,
                         seg_duration=Config.mic_seg_duration,
                         seg_overlap=Config.mic_seg_overlap,
-                        context=Config.context,
+                        context=self._session_context,
                         language=Config.language,
+                        partial=Config.status_toast,
                     )
                     asyncio.create_task(self._send_message(message))
-                    
+
+                    # 首个音频块发出后，显示“正在聆听”输入状态 Toast（复用本次已采样的光标矩形）
+                    if not self._listening_shown:
+                        self._listening_shown = True
+                        # 真正进入聆听状态时静音其他软件的声音（松开按键或取消时恢复）
+                        self._start_mute()
+                        if self._ws_manager.is_connected:
+                            caret_rect = self._input_ctx.caret_rect if self._input_ctx else None
+                            self.app.status_toast.start_listening(anchor_rect=caret_rect)
+
                 elif task['type'] == 'finish':
+                    self._stop_mute()
+                    await self._ensure_session_context()
+
                     # 如果有缓存的数据未发送，先发送缓存
                     if self._cache:
                         data = np.concatenate(self._cache)
@@ -164,15 +314,16 @@ class AudioRecorder:
                         message = AudioMessage(
                             task_id=self.task_id,
                             source='mic',
-                            data=base64.b64encode(
-                                np.mean(data[::3], axis=1).tobytes()
-                            ).decode('utf-8'),
+                            data='',
+                            audio_bytes=float32_to_pcm16_bytes(np.mean(data[::3], axis=1)),
+                            audio_format=AUDIO_FORMAT_PCM_S16LE,
                             is_final=False,
                             time_start=self._start_time,
                             seg_duration=Config.mic_seg_duration,
                             seg_overlap=Config.mic_seg_overlap,
-                            context=Config.context,
+                            context=self._session_context,
                             language=Config.language,
+                            partial=Config.status_toast,
                         )
                         asyncio.create_task(self._send_message(message))
 
@@ -190,17 +341,24 @@ class AudioRecorder:
                         task_id=self.task_id,
                         source='mic',
                         data='',
+                        audio_bytes=b'',
+                        audio_format=AUDIO_FORMAT_PCM_S16LE,
                         is_final=True,
                         time_start=self._start_time,
                         seg_duration=Config.mic_seg_duration,
                         seg_overlap=Config.mic_seg_overlap,
-                        context=Config.context,
+                        context=self._session_context,
                         language=Config.language,
                     )
                     asyncio.create_task(self._send_message(message))
                     break
 
         except asyncio.CancelledError:
+            self._stop_mute()
+            if self._ctx_task is not None and not self._ctx_task.done():
+                self._ctx_task.cancel()
+            self._ctx_task = None
+            self.state.pop_input_context(self.task_id)
             # 录音被取消（短按时间过短 / 单击模式超时取消）。
             # 此时本会话的 begin 以及阈值前积攒的 data 可能还残留在全局
             # queue_in 中，而该队列由所有录音会话共用。若不清理，下一次
@@ -220,6 +378,7 @@ class AudioRecorder:
             raise
 
         except Exception as e:
+            self._stop_mute()
             logger.error(f"录音任务错误: {e}", exc_info=True)
     
     def get_file_manager(self) -> Optional[AudioFileManager]:

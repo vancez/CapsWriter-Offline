@@ -3,7 +3,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 # 版本信息
-__version__ = '2.6'
+__version__ = '2.6.1'
 
 # 项目根目录
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -13,6 +13,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 class ClientConfig:
     addr = '127.0.0.1'          # Server 地址
     port = '6016'               # Server 端口
+    secret_key = ''             # 通信加密密钥（留空不加密；与服务端填相同字符串启用 AES-256-GCM 加密与鉴权）
+    proxy = ''                  # 代理地址（留空不走代理；'system' 用系统代理；支持 'http://127.0.0.1:7890'、'socks5://127.0.0.1:1080'、'socks5h://user:pass@host:port' 等）
 
     # 快捷键配置列表
     shortcuts = [
@@ -42,9 +44,20 @@ class ClientConfig:
 
     save_audio = True           # 是否保存录音文件
     audio_name_len = 20         # 将录音识别结果的前多少个字存储到录音文件名中，建议不要超过200
+    mute_other_audio = True     # 聆听时静音其他软件的声音（系统默认播放设备），结束后自动恢复
     
-    context = ''                # 提示词上下文，用于辅助 Fun-ASR-Nano 模型识别（例如输入人名、地名、专业术语等）
+    context = ''                # 提示词上下文，用于辅助 Fun-ASR-Nano / Qwen3-ASR 模型识别（例如输入人名、地名、专业术语等）
     language = 'auto'           # 识别语言：'auto', 'chinese', 'english', 'japanese' 等（各引擎支持范围不同）
+
+    # 自动读取当前焦点输入框上下文（光标前文本 + 当前选中待替换文本 + 光标后文本）
+    auto_input_context = True                   # 是否自动采集焦点输入框内容并注入 ASR / LLM 上下文
+    auto_input_context_before = 150             # 传给 ASR 的光标前最大字符数
+    auto_input_context_selected = 100           # 传给 ASR 的当前选中待替换文本最大字符数
+    auto_input_context_after = 100              # 传给 ASR 的光标后最大字符数
+    auto_input_context_strip_mid_punc = True    # 句中插入或选区替换（光标后同段仍有内容）时，自动去除末尾句号/逗号
+    auto_input_context_blacklist = [            # 禁止自动读取输入框内容的进程名（隐私保护）
+        'KeePass.exe', 'KeePassXC.exe', '1Password.exe', 'Bitwarden.exe',
+    ]
 
     trash_punc = '，。,.'       # 识别结果要消除的末尾标点
     trash_punc_thresh = 8       # 识别结果的单词数量低于阈值时，强制去除末尾标点
@@ -60,6 +73,18 @@ class ClientConfig:
 
     llm_enabled = True          # 是否启用 LLM 润色功能，需要配置 LLM/ 目录下的角色文件
     llm_stop_key = 'esc'        # 中断 LLM 输出的快捷键
+
+    # 输入状态 Toast：听写过程中显示聆听/识别/润色进度，并充当输入状态指示
+    # 最终结果仍然一次性上屏到目标窗口，不受此选项影响
+    status_toast = True                 # 是否启用输入状态 Toast（同时向服务端请求实时中间结果）
+    status_toast_duration = 400        # 完成后停留时长（毫秒）
+    status_toast_max_width = 0.35       # 窗口最大宽度（0-1 为屏幕比例，>1 为像素值），宽度随内容自适应
+    status_toast_alpha = 0.85           # 窗口不透明度（0-1，越小越透明）
+    status_toast_radius = 16            # 窗口圆角半径（像素，0 为直角）
+    status_toast_font_family = ''       # 字体名称（空字符串使用系统默认）
+    status_toast_font_size = 16         # 字体大小（像素）
+    status_toast_font_color = 'white'   # 字体颜色
+    status_toast_bg_color = '#2b2b2b'   # 背景颜色
 
     enable_tray = True          # 客户端默认启用托盘图标功能
 

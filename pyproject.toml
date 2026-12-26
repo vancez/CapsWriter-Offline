@@ -1,6 +1,6 @@
 [project]
 name = "capswriter-offline"
-version = "2.5.0a0"
+version = "2.6.1"
 description = "CapsWriter-Offline 离线语音输入工具"
 requires-python = ">=3.14"
 
@@ -13,14 +13,12 @@ dependencies = [
     "sentencepiece",
     "soundfile",
     "numba",
-
     # 网络与 API
     "websockets",
     "openai",
     "ollama",
     "httpx",
     "requests",
-
     # CLI 与界面
     "rich",
     "typer",
@@ -28,7 +26,6 @@ dependencies = [
     "markdown",
     "markdown-it-py",
     "tkhtmlview",
-
     # 输入与硬件
     "keyboard",
     "pynput",
@@ -37,20 +34,19 @@ dependencies = [
     "watchdog",
     "pystray",
     "Pillow",
-
     # 数据处理
     "pypinyin",
     "srt",
     "rapidfuzz",
     "pydub",
-
     # 对齐器分词（日/韩）
     "nagisa",
     "soynlp",
-
     # Windows
     "pywin32",
     "psutil",
+    "cryptography>=51.0.1",
+    "python-socks>=3.2.2",
 ]
 
 [dependency-groups]

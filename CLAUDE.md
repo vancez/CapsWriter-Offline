@@ -8,22 +8,23 @@
     - **Client**: 轻量启动，负责全局快捷键监听、录音采集、UI 展示。
 - **源代码开放**: 入口 [`start_server.py`](start_server.py) / [`start_client.py`](start_client.py) 为冻结入口；核心源码在 [`core/`](core/) 目录，发行版保留为源码供用户修改。
 - **配置化**: [`config_client.py`](config_client.py) / [`config_server.py`](config_server.py) 及 `hot*.txt`、[`LLM/*.py`](LLM/) 位于根目录。
-- **版本**: v2.5-alpha（2026-04-28）
+- **版本**: v2.6.1（2026-12-26）
 
 ## 架构细节与流程 (Architecture & Workflows)
 
 ### 1. 识别全链路 (Recognition Flow)
-- **采集**: Client 监听快捷键（默认 CapsLock 和 X2）。按下就开始收集录音chunk，超过 **0.3s (Threshold)** 不松则触发识别，**实时流式**通过 WebSocket 发送。
-- **切片 (Slicing)**: Client 配置 `mic_seg_duration` (60s) 和 `mic_seg_overlap` (4s)。Server 仅基于时间切片，**禁用 VAD** 以保留完整上下文。
+- **采集与上下文**: Client 监听快捷键（默认 CapsLock 和 X2）。按下 `begin` 时即异步只读采集焦点输入框上下文与光标位置（[`input_context.py`](core/tools/input_context.py)，UIA/Win32，跳过密码框），与 **0.3s (Threshold)** 音频缓冲并行；超过阈值后正式进入聆听（按需通过 [`audio_mute.py`](core/tools/audio_mute.py) 静音系统默认播放设备）并弹出光标附近的不抢焦点状态 Toast（[`status_toast.py`](core/client/output/status_toast.py)）。
+- **传输协议**: Client 将音频转为 **16kHz 单声道 `int16` PCM 二进制帧**（去掉 Base64，禁用 `permessage-deflate`，省 ~62% 带宽），经 [`core/transport.py`](core/transport.py) 流式发送；支持配置 `secret_key` 启用 **AES-256-GCM** 加密与握手阶段双向 HMAC-SHA256 校验（密钥不匹配时 HTTP 401 直接拒绝且客户端停止重连），以及客户端 HTTP / SOCKS4 / SOCKS5 代理（`proxy`）。
+- **切片与实时预览 (Slicing & Partial Preview)**: Client 配置 `mic_seg_duration` (60s) 和 `mic_seg_overlap` (4s)。Server 基于时间切片（**禁用 VAD**），并按客户端 `partial` 请求定期推送缓冲区快照的中间预览（`is_partial=True`），采用冷启动免疫 + 耗时自适应跳过且正式任务优先调度；预览仅刷新状态 Toast，不污染会话结果。
 - **Server 处理**:
     - **双重结果**: 同时计算 `text` (简单文本拼接, Robust) 和 `text_accu` (基于 Token 时间戳去重, Precision)。
-    - **拼接算法**: `text_accu`使用 **Token 时间戳去重** ([`core/server/merger/`](core/server/merger/))，`text` 使用 **模糊文本匹配**。
+    - **拼接算法**: `text_accu` 使用 **Token 时间戳去重** ([`core/server/merger/`](core/server/merger/))，`text` 使用 **模糊文本匹配**。
 - **Client 后处理**:
-    - **触发**: 用户**松开按键** -> Server 返回 IsFinal 结果。
+    - **触发**: 用户**松开按键** -> 恢复系统音频静音 -> Server 返回 `is_final=True` 结果。
     - **热词 (RAG)**: 基于 **音素 (Phoneme)** 的两阶段模糊检索，匹配 `hot.txt`（统一中英文热词）。
-    - **规则替换**: `hot-rule.txt` 正则替换。
-    - **LLM 润色**: 根据角色配置进行智能润色或回答。
-    - **上屏**: 模拟键盘输入或 Toast 显示。
+    - **规则替换与句中标点**: `hot-rule.txt` 正则替换；当光标后同段仍有内容时自动去除末尾多余句号/逗号。
+    - **LLM 润色**: 根据角色配置进行智能润色或回答（支持流式同步到状态 Toast）。
+    - **上屏**: 最终结果仍一次性模拟键盘输入或粘贴上屏（或角色 Toast 弹窗显示）。
 
 ### 2. 客户端模式 (Client Modes)
 - **听写 (Dictation)**: 默认模式。按住快捷键 -> 发送音频 -> 松开上屏。
@@ -35,9 +36,10 @@
 - **角色触发**: 检测识别结果前缀（如"翻译"、"助理"），匹配 [`LLM/`](LLM/) 下定义的角色。
 - **Context 组装**（根据角色配置决定是否启用）:
     1.  **潜在热词**: RAG 检索 `hot.txt`（`enable_hotwords`）。
-    2.  **选中文字**: 模拟 Ctrl+C 获取的鼠标选中文本（`enable_read_selection`）。
-    3.  **对话历史**: 保留上下文历史记录（`enable_history`）。
-    4.  **用户指令**: 当前语音输入内容。
+    2.  **焦点输入框上下文**: 通过 UIA/Win32 只读采集的光标前后文与选中待替换文本（`<CURSOR>` / `<SELECTION>`，`enable_read_input_box`），已读到选区时自动免 `Ctrl+C`。
+    3.  **选中文字**: 模拟 Ctrl+C 获取的鼠标选中文本（`enable_read_selection`，非输入框或未采到选区时回退）。
+    4.  **对话历史**: 保留上下文历史记录（`enable_history`）。
+    5.  **用户指令**: 当前语音输入内容。
 - **输出模式**:
     - **typing**: 直接模拟键盘打字输出。
     - **toast**: 在 Toast 弹窗中显示，支持 Markdown 渲染。
@@ -96,16 +98,17 @@
     - [`audio/`](core/client/audio/) - `AudioStreamManager` / `Recorder` / `FileManager`
     - [`shortcut/`](core/client/shortcut/) - `ShortcutManager`（pynput）快捷键系统
     - [`output/result_processor.py`](core/client/output/result_processor.py) - `ResultProcessor` 后处理核心
+    - [`output/status_toast.py`](core/client/output/status_toast.py) - `StatusToast` 输入状态与实时预览弹窗
     - [`output/text_output.py`](core/client/output/text_output.py) - `TextOutput` 上屏
-    - [`hotword/`](core/client/hotword/) - 热词系统（Phoneme RAG + Rule + Rectification）
+    - [`hotword/`](core/client/hotword/) - 热词系统（Phoneme RAG + Rule）
     - [`llm/`](core/client/llm/) - LLM 子系统（角色加载、上下文、API 调用）
     - [`manager/`](core/client/manager/) - `MicRunner` / `FileRunner` / `TrayManager`
     - [`transcribe/`](core/client/transcribe/) - `FileTranscriber` 文件转录
     - [`diary/diary_writer.py`](core/client/diary/diary_writer.py) - `DiaryWriter` 日记归档
     - [`udp/`](core/client/udp/) - UDP 广播与远程控制
-- **共享工具**: [`core/tools/`](core/tools/) — ITN、格式化、信号处理、窗口检测、简繁转换
-- **UI 组件**: [`core/ui/`](core/ui/) — Toast、Tray、对话框（热词/纠错）
-- **协议**: [`core/protocol.py`](core/protocol.py) — `AudioMessage` + `RecognitionMessage`
+- **共享工具**: [`core/tools/`](core/tools/) — ITN、格式化、信号处理、窗口/光标检测（`window_detector.py` / `uia_caret.py`）、输入框上下文采集（`input_context.py`）、聆听静音（`audio_mute.py`）、简繁转换
+- **UI 组件**: [`core/ui/`](core/ui/) — Toast、Win10 抗锯齿分层圆角外壳（`layered_shell.py`）、Tray、对话框（热词/上下文）
+- **协议与传输**: [`core/protocol.py`](core/protocol.py)（`AudioMessage` + `RecognitionMessage`）、[`core/transport.py`](core/transport.py)（`int16` 二进制帧、AES-256-GCM 加密与握手双向 HMAC 校验）
 - **日志**: `logs/client_latest.log` & `logs/server_latest.log`（排查问题唯一入口）
 
 ## 打包与部署 (Build)
@@ -146,31 +149,30 @@
 ```
 [Microphone] -> sounddevice callback -> asyncio.Queue
    |
-   v  (ShortcutManager 检测按键)
-[AudioStreamManager] 开始录音 -> WebSocketManager 发送 AudioMessage (base64 chunks)
-   |
-   v  (WebSocket, 子协议 "binary")
-[Server: SocketManager] -> ws_recv -> AudioCache 切片 -> Task -> multiprocessing.Queue
+   v  (ShortcutManager 检测按键 -> 异步 UIA/Win32 采集输入框上下文与光标位置)
+[AudioRecorder] 超过 0.3s 阈值 -> 静音其他软件音频 -> 弹出光标附近 StatusToast
+   |  (降采样 16kHz int16 PCM -> TransportCodec 二进制帧 + 可选 AES-256-GCM 加密)
+   v  (WebSocket, compression=None, 握手阶段双向 HMAC 校验, 支持 HTTP/SOCKS 代理)
+[Server: SocketManager] -> ws_recv 解密还原 float32 -> AudioCache 切片/预览快照 -> multiprocessing.Queue
    |
    v
 [Worker 子进程: RecognizerWorker]
-   |-- TaskPipeline: 音频预处理 -> ASR 解码 -> 文本合并 -> 格式化
-   |-- 输出两路结果: text (简单合并) + text_accu (时间戳去重)
+   |-- TaskPipeline: 音频预处理 -> ASR 解码 (正式任务优先于中间预览) -> 文本合并 -> 格式化
+   |-- 输出: is_partial 预览帧 / 最终两路结果 text (简单合并) + text_accu (时间戳去重)
    |
    v
-[Server: ws_send] -> RecognitionMessage -> WebSocket -> Client
+[Server: ws_send] -> TransportCodec (可选 AES-256-GCM) -> WebSocket -> Client
    |
    v
 [Client: ResultProcessor]
-   |-- 音素热词纠正 (FastRAG + AccuRAG)
-   |-- 正则规则替换 (hot-rule.txt)
-   |-- LLM 角色检测 -> 上下文组装 -> API 调用 -> 流式输出
-   |-- TextOutput 上屏 (type/paste) 或 Toast 显示
-   |-- DiaryWriter 日记归档
-   |-- UDP 广播识别结果
+   |-- 中间预览帧 -> 仅刷新 StatusToast
+   |-- 最终结果 -> 音素热词纠正 (FastRAG + AccuRAG) + 句中去尾标点 + 正则规则替换
+   |-- LLM 角色检测 -> 组装热词/输入框上下文(<CURSOR>/<SELECTION>)/历史 -> 流式输出
+   |-- TextOutput 一次性上屏 (type/paste) 或角色 Toast 显示 -> StatusToast 短暂停留后关闭
+   |-- DiaryWriter 日记归档 + UDP 广播识别结果
 ```
 
 ## 用户偏好 (User Preferences)
 - **语言**: 中文 (Chinese)，总结、Plan、WalkThrough、注释都要用中文。
-- **环境**: 运行环境是 `conda activate c`，或用 `D:/anaconda3/envs/c/python.exe` 或 `conda run -n c` 执行。所有的临时 Python 代码要先写到临时脚本文件，再运行，而不要直接用命令行跑代码。临时脚本用完不要删。
+- **环境**: 项目使用 `uv` 管理依赖（`.venv` 为 Python 3.14），可执行 `uv run ...` 或直接使用 `.venv/Scripts/python.exe`。安装运行目录位于上级目录 `D:\CapsWriter-Offline`（PyInstaller `noarchive=True` Python 3.13 环境，加载外置 `core/` 与 `config_*.py`）。所有的临时 Python 测试脚本写到独立脚本文件再运行（已被 `test_*.py` 忽略），用完无需删除。
 

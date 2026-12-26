@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 
 # 版本信息
-__version__ = '2.6'
+__version__ = '2.6.1'
 
 # 项目根目录
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -12,6 +12,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 class ServerConfig:
     addr = '0.0.0.0'
     port = '6016'
+    secret_key = ''             # 通信加密密钥（留空不加密；与客户端填相同字符串启用 AES-256-GCM 加密与鉴权）
 
     # 语音模型选择：'qwen_asr', 'fun_asr_nano', 'sensevoice', 'paraformer'
     model_type = 'qwen_asr'
@@ -31,6 +32,13 @@ class ServerConfig:
     gpu_boost_cmd = 'nvidia-smi -lmc 9000'      # GPU 预加速命令，锁定显存频率到9000MHz（根据实际 GPU 调整）
     gpu_unboost_cmd = 'nvidia-smi -rmc'         # GPU 取消预加速命令，恢复显存到默认频率
     gpu_unboost_timeout = 1                     # 空闲多少秒后取消加速
+
+    # 听写过程中的实时中间结果预览（客户端状态 Toast 显示用，由客户端按需请求）
+    partial_enabled = True                      # 总开关：是否允许中间结果预览
+    partial_interval = 1.0                      # 两次预览提交的最小间隔（秒）
+    partial_min_audio = 0.5                     # 缓冲区音频达到该时长后才开始预览（秒）
+    partial_min_growth = 0.3                    # 距上次预览至少新增该时长的音频才再次预览（秒）
+    partial_max_cost = 0.8                      # 单次预览预计耗时超过该值（秒）则跳过，避免拖慢最终结果
 
     # 集成显卡兼容性补丁
     # os.environ["GGML_VK_DISABLE_COOPMAT"] = "1"   # AMD集显无法加载 GGUF 模型时尝试

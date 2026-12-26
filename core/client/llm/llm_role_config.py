@@ -36,6 +36,10 @@ class RoleConfig:
     enable_hotwords: bool = False                 # 是否读取潜在热词列表
     enable_read_selection: bool = False           # 是否读取鼠标所选文字（通过 Ctrl+C）
     selection_max_length: int = 1000              # 选中文字最大长度
+    enable_read_input_box: bool = True            # 是否读取焦点输入框前后文/光标位置/选中待替换文本（只读 UIA/Win32，不碰剪贴板）
+    input_box_before_max_length: int = 300        # 输入框光标前最大字符数
+    input_box_selected_max_length: int = 300      # 输入框选中文本最大字符数
+    input_box_after_max_length: int = 200         # 输入框光标后最大字符数
 
     # 输出配置
     output_mode: str = 'typing'                   # 输出方式: 'typing' 或 'toast' (即打字输出或弹窗输出)

@@ -7,8 +7,10 @@
 2. text_accu (精确拼接): 基于时间戳去重，用于字幕生成
 """
 
+import copy
 import re
 import time
+import numpy as np
 from core.server.state import WorkerState, console
 from core.server.schema import Task, Result
 from core.server.formatter import TextFormatter
@@ -42,6 +44,102 @@ class TaskPipeline:
         self.formatter = TextFormatter(punc_model)
         self.state = state or WorkerState()
 
+        # 中间预览解码耗时观测：(音频时长, 解码耗时) 采样点，用于估算后续预览成本
+        self._partial_points = []
+
+    # ========== 实时中间预览 ==========
+
+    def _estimate_partial_cost(self, audio_duration: float) -> float:
+        """估算给定音频时长下预览解码的耗时（秒）
+
+        用最近的有效采样点（音频时长 >= 0.8s）做线性拟合：耗时 ≈ 固定开销 + 实时率 × 时长。
+        过短音频（如首次 0.5s 预览）的耗时主要被模型/显卡冷启动与固定开销主导，不代表
+        真实速度，不参与拟合，也不在其上做限流判断。
+        """
+        pts = self._partial_points
+        if not pts:
+            return 0.0
+
+        valid = [(d, c) for d, c in pts if d >= 0.8]
+        if len(valid) < 2:
+            # 有效采样不足，暂不限制（先多跑几次预览收集数据）
+            return 0.0
+
+        n = len(valid)
+        mean_d = sum(d for d, _ in valid) / n
+        mean_c = sum(c for _, c in valid) / n
+        denom = sum((d - mean_d) ** 2 for d, _ in valid)
+        slope = (
+            sum((d - mean_d) * (c - mean_c) for d, c in valid) / denom
+            if denom > 1e-6 else 0.0
+        )
+        if slope <= 0:
+            # 耗时基本不随时长增长（固定开销为主），按实测最大耗时保守估计
+            return max(c for _, c in valid)
+        intercept = max(0.0, mean_c - slope * mean_d)
+        return intercept + slope * audio_duration
+
+    def should_run_partial(self, task: Task) -> bool:
+        """判断是否值得执行中间预览：预计耗时过长则跳过，保护最终结果延迟"""
+        audio_duration = len(task.data) / (task.samplerate * 4)  # float32 每采样 4 字节
+        est_cost = self._estimate_partial_cost(audio_duration)
+        if est_cost > Config.partial_max_cost:
+            logger.debug(
+                f"预览预计耗时 {est_cost:.2f}s 超过阈值 {Config.partial_max_cost}s，"
+                f"跳过（音频 {audio_duration:.2f}s）"
+            )
+            return False
+        return True
+
+    def _process_partial(self, task: Task) -> Result:
+        """处理中间预览任务：只做解码预览，不写入会话累积状态"""
+        session = self.state.get_session(task.task_id, task.socket_id, task.type)
+        base = session.result
+
+        # 浅拷贝一份用于返回，避免污染会话累积结果
+        preview = copy.copy(base)
+        preview.tokens = []
+        preview.timestamps = []
+        preview.text_accu = ''
+        preview.is_final = False
+        preview.is_partial = True
+        preview.time_start, preview.time_submit = task.time_start, task.time_submit
+
+        samples = np.frombuffer(task.data, dtype=np.float32)
+        if len(samples) < 1600:
+            preview.time_complete = time.time()
+            return preview
+
+        try:
+            t_start = time.perf_counter()
+            stream = self.recognizer.create_stream()
+            stream.accept_waveform(task.samplerate, samples)
+            self.recognizer.decode_stream(stream, context=task.context, language=task.language)
+            decode_time = time.perf_counter() - t_start
+
+            # 合并已提交片段的文本与当前快照的预览文本
+            segment_text = stream.result.text.replace('@@', '').strip()
+            segment_text = re.sub(r'\s+', ' ', segment_text)
+            preview.text = merge_by_text(base.text, segment_text)
+
+            audio_duration = len(samples) / task.samplerate
+            preview.duration = base.duration + audio_duration
+
+            # 记录实测耗时，供自适应跳过逻辑使用（仅保留最近几个采样点）
+            self._partial_points.append((audio_duration, decode_time))
+            if len(self._partial_points) > 6:
+                self._partial_points.pop(0)
+
+            logger.debug(
+                f"中间预览: 时长={audio_duration:.2f}s, 解码={decode_time:.3f}s, "
+                f"文本={preview.text[:30]}{'...' if len(preview.text) > 30 else ''}"
+            )
+        except Exception as e:
+            logger.warning(f"中间预览解码失败: {e}")
+
+        preview.time_complete = time.time()
+        return preview
+
     def _process_simple_merge(self, result: Result, stream_result_text: str) -> None:
         """ 处理简单文本拼接（主要输出，用于语音输入） """
         try:
@@ -60,6 +158,10 @@ class TaskPipeline:
         """
         处理单个音频任务片段并返回识别结果
         """
+        # 中间预览任务走独立分支，不写入会话累积状态
+        if task.is_partial:
+            return self._process_partial(task)
+
         try:
             logger.info(f"任务 {task.task_id[:8]}, 语言={task.language}, 类型={task.type}")
             is_first_segment = task.task_id not in self.state.sessions

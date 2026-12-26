@@ -105,6 +105,9 @@ class ShortcutTask:
         self.state.stop_recording()
         self._status.stop()
 
+        # 关闭尚未完成的状态 Toast
+        self.app.status_toast.cancel()
+
         self.task.cancel()
         self.task = None
 
@@ -115,6 +118,9 @@ class ShortcutTask:
         self.is_recording = False
         self.state.stop_recording()
         self._status.stop()
+
+        # 状态 Toast 切到“正在识别”
+        self.app.status_toast.on_release()
 
         asyncio.run_coroutine_threadsafe(
             self.state.queue_in.put({

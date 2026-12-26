@@ -57,8 +57,8 @@ class MediaTool:
 
     @staticmethod
     def build_ffmpeg_cmd(file: Path) -> List[str]:
-        """构建提取音频的 FFmpeg 命令"""
+        """构建提取音频的 FFmpeg 命令（输出 16kHz 单声道 int16 PCM）"""
         return [
             "ffmpeg", "-i", str(file),
-            "-f", "f32le", "-ac", "1", "-ar", "16000", "-"
+            "-f", "s16le", "-ac", "1", "-ar", "16000", "-"
         ]

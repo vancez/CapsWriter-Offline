@@ -13,6 +13,8 @@ watchdog
 
 # network and api 
 websockets
+cryptography
+python-socks
 openai
 ollama
 httpx

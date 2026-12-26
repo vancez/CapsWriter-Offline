@@ -4,7 +4,9 @@ from multiprocessing import Queue
 
 from ..state import console
 from ..schema import Result
+from config_server import ServerConfig as Config
 from core.protocol import RecognitionMessage
+from core.transport import TransportCodec
 from core.tools.asyncio_to_thread import to_thread
 from .. import logger
 
@@ -32,6 +34,7 @@ async def ws_send(app):
             msg = RecognitionMessage(
                 task_id=result.task_id,
                 is_final=result.is_final,
+                is_partial=result.is_partial,
                 duration=result.duration,
                 time_start=result.time_start,
                 time_submit=result.time_submit,
@@ -52,12 +55,21 @@ async def ws_send(app):
                 logger.warning(f"客户端 {result.socket_id} 不存在，跳过发送结果，任务ID: {result.task_id}")
                 continue
 
-            # 发送消息
-            await websocket.send(msg.to_json())
+            # 发送消息（通过传输编解码器打包并按需 AES-256-GCM 加密）
+            codec = state.transport
+            if codec is None:
+                codec = TransportCodec(getattr(Config, 'secret_key', ''))
+                state.transport = codec
+            is_legacy = state.socket_legacy.get(result.socket_id, False)
+            payload = codec.pack_recognition(msg, legacy_json=is_legacy)
+            await websocket.send(payload)
             logger.debug(f"发送识别结果，任务ID: {result.task_id}, 文本长度: {len(result.text)}")
 
             if result.type == 'mic':
-                logger.info(f"麦克风识别结果: {result.text}")
+                if result.is_partial:
+                    logger.debug(f"麦克风中间预览: {result.text}")
+                else:
+                    logger.info(f"麦克风识别结果: {result.text}")
             elif result.type == 'file':
                 console.print(f'    转录进度：{result.duration:.2f}s', end='\r')
                 logger.debug(f"文件转录进度: {result.duration:.2f}s")

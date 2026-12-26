@@ -31,7 +31,9 @@ from .udp.udp_control import UDPController
 from .hotword.manager import HotwordManager
 from .llm.llm_handler import LLMHandler
 from .output.text_output import TextOutput
+from .output.status_toast import StatusToast
 from .diary.diary_writer import DiaryWriter
+from core.tools.audio_mute import restore_all_audio
 from core.tools.empty_working_set import empty_current_working_set
 from platform import system
 
@@ -66,6 +68,7 @@ class CapsWriterClient:
         self.llm = LLMHandler(app=self)
         
         self.output = TextOutput()
+        self.status_toast = StatusToast(self)
         self.diary = DiaryWriter(base_path=self.base_dir)
 
         # 初始化各管理器
@@ -86,10 +89,14 @@ class CapsWriterClient:
         """
         logger.info("正在执行 CapsWriterClient 资源释放...")
 
+        # 兜底：若退出时仍处于聆听静音状态，恢复系统音频
+        restore_all_audio()
+
         # 1. 停止核心运行组件
         self.udp.stop()
         self.shortcut.stop()
         self.stream.stop()
+        self.status_toast.close()
 
         # 2. 托盘资源
         self.tray.stop()

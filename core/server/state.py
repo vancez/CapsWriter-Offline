@@ -18,6 +18,7 @@ from core.server.schema import Result, RecognitionSession
 
 if TYPE_CHECKING:
     from .app import CapsWriterServer
+    from core.transport import TransportCodec
 
 # Rich console 用于控制台输出（服务端统一使用此实例）
 console = Console(highlight=False)
@@ -39,6 +40,12 @@ class ServerState:
 
     # WebSocket 连接池
     sockets: Dict[str, websockets.WebSocketServerProtocol] = field(default_factory=dict)
+
+    # 记录客户端是否使用旧版明文 JSON 文本帧（仅未启用加密时兼容用）
+    socket_legacy: Dict[str, bool] = field(default_factory=dict)
+
+    # 传输层编解码与加密器（在 SocketManager.start 中初始化）
+    transport: Optional[TransportCodec] = None
     
     # 跨进程共享的 socket ID 列表（需要用 Manager().list() 初始化）
     sockets_id: Optional[ListProxy] = None

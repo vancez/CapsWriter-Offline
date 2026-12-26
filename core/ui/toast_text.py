@@ -52,10 +52,16 @@ class ToastWindowText(ToastWindowBase):
         streaming: bool = False,
         stop_callback: Optional[Callable[[], None]] = None,
         markdown: bool = False,
-        editable: bool = False
+        editable: bool = False,
+        alpha: float = 1.0,
+        auto_width: bool = False,
+        anchor: str = 'center',
+        anchor_rect: Optional[tuple] = None,
+        corner_radius: int = 0,
+        pause_on_hover: bool = True
     ) -> None:
         """创建基于 Text 组件的浮动消息窗口
-        
+
         Args:
             parent_root: 父窗口（Tk 主窗口）
             text: 初始文本内容
@@ -70,12 +76,21 @@ class ToastWindowText(ToastWindowBase):
             stop_callback: 窗口关闭时的回调函数
             markdown: 是否启用 Markdown 渲染
             editable: Markdown 渲染后是否允许编辑
+            alpha: 窗口不透明度（0-1，1 为不透明）
+            auto_width: 是否按内容自适应宽度（Text 窗口暂不支持）
+            anchor: 初始定位方式：'center' 屏幕中央，'caret' 输入光标附近
+            anchor_rect: 输入光标的屏幕矩形 (left, top, right, bottom)
+            corner_radius: 圆角半径（像素，0 为直角）
+            pause_on_hover: 鼠标悬停时是否暂停自动关闭
         """
         # 初始化基类
         super().__init__(
             parent_root, text, font_size, font_family, bg, fg,
             duration, initial_width, initial_height, streaming,
-            stop_callback, markdown, editable
+            stop_callback, markdown, editable,
+            alpha=alpha, auto_width=auto_width, anchor=anchor,
+            anchor_rect=anchor_rect, corner_radius=corner_radius,
+            pause_on_hover=pause_on_hover
         )
 
         # 创建字体对象用于计算行高
@@ -196,6 +211,7 @@ class ToastWindowText(ToastWindowBase):
                 y = self.window.winfo_y()
 
             self.window.geometry(f'{window_width}x{int(window_height)}+{x}+{y}')
+            self._apply_rounded_corners()
         except tk.TclError as e:
             logger.warning(f"设置窗口位置失败: {e}")
 
@@ -254,10 +270,53 @@ class ToastWindowText(ToastWindowBase):
                     curr_y = self.window.winfo_y()
                     self.window.geometry(f"{current_w}x{int(needed_h)}+{curr_x}+{curr_y}")
 
+                # 内容变化后刷新圆角分层外壳画面
+                self._apply_rounded_corners()
                 self.last_char_count = current_char_count
             except tk.TclError:
                 # 窗口已被销毁，停止流式输出
                 self.streaming = False
+
+    def replace_text(self, new_text: str) -> None:
+        """整段替换文本内容（可增可减），并自适应窗口高度
+
+        与 update_text 的流式追加不同，本方法会清空原有内容后重新写入，
+        适用于状态类 Toast（如“正在聆听”→“正在识别”→“润色结果”）。
+
+        Args:
+            new_text: 新的完整文本内容
+        """
+        try:
+            if not self.window.winfo_exists():
+                self.streaming = False
+                return
+        except tk.TclError:
+            self.streaming = False
+            return
+
+        self.full_text = new_text
+        try:
+            self.text_area.config(state=tk.NORMAL)
+            self.text_area.delete('1.0', tk.END)
+            self.text_area.insert(tk.END, new_text)
+            self.text_area.config(state=tk.DISABLED)
+
+            self.window.update_idletasks()
+
+            result = self.text_area.count('1.0', 'end', 'displaylines')
+            current_lines = max(result[0] if result else 1, 1)
+            needed_h = max((current_lines * self.line_height) + HEIGHT_PADDING, MIN_WINDOW_HEIGHT)
+
+            self.text_area.config(height=current_lines)
+            self.last_char_count = len(new_text)
+
+            curr_x = self.window.winfo_x()
+            curr_y = self.window.winfo_y()
+            width = self._calculate_actual_width()
+            self.window.geometry(f"{width}x{int(needed_h)}+{curr_x}+{curr_y}")
+            self._apply_rounded_corners()
+        except tk.TclError:
+            self.streaming = False
 
     def _destroy_content_widget(self) -> None:
         """销毁 Text 组件"""

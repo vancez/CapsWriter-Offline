@@ -62,6 +62,7 @@ class ClientState:
     recording: bool = False
     recording_start_time: float = 0.0
     audio_files: Dict[str, Path] = field(default_factory=dict)
+    input_contexts: Dict[str, Any] = field(default_factory=dict)
 
     # 最近一次识别结果（用于手动添加纠错记录）
     last_recognition_text: Optional[str] = None
@@ -102,6 +103,7 @@ class ClientState:
         self.recording = False
         self.recording_start_time = 0.0
         self.audio_files.clear()
+        self.input_contexts.clear()
         
         logger.debug("客户端状态重置完成")
     
@@ -176,6 +178,22 @@ class ClientState:
             text: 输出文本内容
         """
         self.last_output_text = text
+
+    def register_input_context(self, task_id: str, input_context: Any) -> None:
+        """注册录音任务对应的焦点输入框上下文快照"""
+        if not task_id or input_context is None:
+            return
+        # 防止异常情况下字典无限增长
+        if len(self.input_contexts) > 32:
+            oldest = next(iter(self.input_contexts))
+            self.input_contexts.pop(oldest, None)
+        self.input_contexts[task_id] = input_context
+
+    def pop_input_context(self, task_id: str) -> Optional[Any]:
+        """获取并移除录音任务对应的焦点输入框上下文快照"""
+        if not task_id:
+            return None
+        return self.input_contexts.pop(task_id, None)
 
 
 

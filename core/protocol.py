@@ -7,6 +7,7 @@
 """
 
 from __future__ import annotations
+import base64
 from dataclasses import dataclass, field, asdict
 from typing import List, Literal, Optional
 import json
@@ -20,25 +21,35 @@ class AudioMessage:
     Attributes:
         task_id: 任务唯一标识
         source: 音频来源 ('mic' 麦克风 或 'file' 文件)
-        data: Base64 编码的音频数据 (float32, 16kHz, mono)
+        data: Base64 编码的音频数据（旧版文本协议兼容字段）
         is_final: 是否为当前任务的最后一个数据包
         time_start: 录音/音频开始时间戳
         seg_duration: 分段时长（秒）
         seg_overlap: 重叠时长（秒）
+        partial: 是否请求服务端回传实时中间结果预览（用于状态 Toast 显示）
+        audio_bytes: 原始二进制音频字节（新版二进制帧使用，免 Base64 开销）
+        audio_format: 音频采样格式 ('pcm_s16le' 或 'pcm_f32le')
     """
     task_id: str
     source: Literal['mic', 'file']
-    data: str                    # base64 编码的音频
+    data: str                    # base64 编码的音频（兼容旧版 JSON 协议）
     is_final: bool
     time_start: float
     seg_duration: float = 15.0
     seg_overlap: float = 2.0
     context: str = ''
     language: str = 'auto'
+    partial: bool = False        # 是否需要中间结果预览
+    audio_bytes: Optional[bytes] = None
+    audio_format: str = 'pcm_f32le'
 
     def to_json(self) -> str:
-        """序列化为 JSON 字符串"""
-        return json.dumps(asdict(self), ensure_ascii=False)
+        """序列化为 JSON 字符串（兼容旧版文本协议）"""
+        payload = asdict(self)
+        raw_bytes = payload.pop('audio_bytes', None)
+        if not payload['data'] and raw_bytes:
+            payload['data'] = base64.b64encode(raw_bytes).decode('utf-8')
+        return json.dumps(payload, ensure_ascii=False)
     
     @classmethod
     def from_dict(cls, data: dict) -> AudioMessage:
@@ -46,13 +57,15 @@ class AudioMessage:
         return cls(
             task_id=data['task_id'],
             source=data['source'],
-            data=data['data'],
+            data=data.get('data', ''),
             is_final=data['is_final'],
             time_start=data['time_start'],
             seg_duration=data.get('seg_duration', 15.0),
             seg_overlap=data.get('seg_overlap', 2.0),
             context=data.get('context', ''),
             language=data.get('language', 'auto'),
+            partial=data.get('partial', False),
+            audio_format=data.get('audio_format', 'pcm_f32le'),
         )
 
 
@@ -64,6 +77,7 @@ class RecognitionMessage:
     Attributes:
         task_id: 任务唯一标识
         is_final: 是否为最终结果（所有片段识别完成）
+        is_partial: 是否为实时中间预览结果（不写入累积状态，仅用于展示）
         duration: 已处理的音频总时长（秒）
         time_start: 录音/音频开始时间戳
         time_submit: 最后一个片段的提交时间戳
@@ -80,10 +94,11 @@ class RecognitionMessage:
     time_start: float
     time_submit: float
     time_complete: float
-    
+
     # 主要输出（简单文本拼接）
     text: str
-    
+    is_partial: bool = False    # 是否为实时中间预览结果
+
     # 精确输出（时间戳拼接）
     text_accu: str = ''
     tokens: List[str] = field(default_factory=list)
@@ -108,6 +123,7 @@ class RecognitionMessage:
             time_submit=data['time_submit'],
             time_complete=data['time_complete'],
             text=data['text'],
+            is_partial=data.get('is_partial', False),
             text_accu=data.get('text_accu', ''),
             tokens=data.get('tokens', []),
             timestamps=data.get('timestamps', []),

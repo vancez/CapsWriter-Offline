@@ -8,8 +8,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import json
 import time
 import uuid
 from pathlib import Path
@@ -19,6 +17,7 @@ from config_client import ClientConfig as Config
 from core.client.state import console
 from core.client.connection import WebSocketManager
 from core.protocol import AudioMessage, RecognitionMessage
+from core.transport import AUDIO_FORMAT_PCM_S16LE
 from .media_tool import MediaTool
 from .result_handler import ResultHandler
 from . import logger
@@ -106,17 +105,29 @@ class FileTranscriber:
                 stderr=asyncio.subprocess.DEVNULL
             )
             
-            # 分块大小：1分钟音频 (16000 * 4 * 60 bytes)
-            chunk_size = 16000 * 4 * 60
+            # 分块大小：1分钟 int16 PCM 音频 (16000 * 2 * 60 = 1.92 MB)
+            chunk_size = 16000 * 2 * 60
             bytes_sent = 0
+            remainder = b''
             
             while True:
-                data = await process.stdout.read(chunk_size)
-                if not data:
+                raw_chunk = await process.stdout.read(chunk_size)
+                if not raw_chunk:
                     break
                 
+                data = remainder + raw_chunk
+                if len(data) % 2 == 1:
+                    # 保证每次发送的 int16 采样点字节对齐，防止管道拆分导致半个采样错位
+                    remainder = data[-1:]
+                    data = data[:-1]
+                else:
+                    remainder = b''
+
+                if not data:
+                    continue
+                
                 bytes_sent += len(data)
-                progress = bytes_sent / 4 / 16000
+                progress = bytes_sent / 2 / 16000
                 if self._audio_duration > 0:
                     prog_str = f'    发送进度：{progress:.2f}s / {self._audio_duration:.2f}s'
                 else:
@@ -126,7 +137,9 @@ class FileTranscriber:
                 message = AudioMessage(
                     task_id=self.task_id,
                     source='file',
-                    data=base64.b64encode(data).decode('utf-8'),
+                    data='',
+                    audio_bytes=data,
+                    audio_format=AUDIO_FORMAT_PCM_S16LE,
                     is_final=False,
                     time_start=time.time(),
                     seg_duration=Config.file_seg_duration,
@@ -142,6 +155,8 @@ class FileTranscriber:
                 task_id=self.task_id,
                 source='file',
                 data='',
+                audio_bytes=b'',
+                audio_format=AUDIO_FORMAT_PCM_S16LE,
                 is_final=True,
                 time_start=time.time(),
                 seg_duration=Config.file_seg_duration,

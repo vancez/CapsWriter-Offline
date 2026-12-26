@@ -8,11 +8,44 @@ WebSocket 管理器 (SocketManager)
 
 import asyncio
 import functools
+from http import HTTPStatus
 import websockets
 from config_server import ServerConfig as Config
+from core.transport import AUTH_ACK_HEADER, AUTH_HEADER, TransportCodec
+from ..state import console
 from .ws_recv import ws_recv
 from .ws_send import ws_send
 from .. import logger # Server module logger
+
+
+def build_handshake_hooks(codec: TransportCodec):
+    """构造 websockets.serve 的握手校验回调（process_request / process_response）。
+
+    在 HTTP Upgrade 握手阶段即完成双向 HMAC 密钥校验：
+    密钥不匹配或单边开启加密时，直接返回 HTTP 401 并断开连接，不进入 WebSocket 阶段。
+    """
+    pending_acks = {}
+
+    def process_request(connection, request):
+        auth_header = request.headers.get(AUTH_HEADER, '')
+        ok, reason, ack = codec.verify_handshake_request(auth_header)
+        if not ok:
+            remote = getattr(connection, 'remote_address', None)
+            remote_str = f"{remote[0]}:{remote[1]}" if remote else "unknown"
+            console.print(f'[bold red]握手拒绝 {remote_str}: {reason}[/bold red]\n')
+            logger.warning(f"握手阶段拒绝客户端 {remote_str}: {reason}")
+            return connection.respond(HTTPStatus.UNAUTHORIZED, f"{reason}\n")
+        if ack:
+            pending_acks[connection.id] = ack
+        return None
+
+    def process_response(connection, request, response):
+        ack = pending_acks.pop(connection.id, None)
+        if ack and getattr(response, 'status_code', None) == 101:
+            response.headers[AUTH_ACK_HEADER] = ack
+        return response
+
+    return process_request, process_response
 
 
 class SocketManager:
@@ -56,10 +89,19 @@ class SocketManager:
         from core.tools.daemon_executor import SimpleDaemonExecutor
         loop.set_default_executor(SimpleDaemonExecutor())
 
-        # 2. 准备连接处理器 (注入 app 引用)
+        # 2. 初始化传输编解码器（如配置了 secret_key，在此一次性派生密钥）
+        codec = TransportCodec(getattr(Config, 'secret_key', ''))
+        self.app.state.transport = codec
+        if codec.enabled:
+            logger.info("传输安全: 已启用 AES-256-GCM 加密与鉴权（二进制帧，无 permessage-deflate）")
+        else:
+            logger.info("传输安全: 未配置 secret_key（明文二进制帧，无 permessage-deflate）")
+
+        # 3. 准备连接处理器 (注入 app 引用)
         handler = functools.partial(ws_recv, app=self.app)
 
-        # 3. 启动服务
+        # 4. 启动服务（在 HTTP Upgrade 握手阶段即校验 secret_key）
+        process_request, process_response = build_handshake_hooks(codec)
         logger.info(f"正在拉起 WebSocket 服务 (监听: {Config.addr}:{Config.port})")
         
         async with websockets.serve(
@@ -67,6 +109,9 @@ class SocketManager:
             Config.addr,
             Config.port,
             subprotocols=["binary"],
+            compression=None,  # 已采用 int16 二进制帧 + 可选 AES-GCM，禁用无效的 permessage-deflate
+            process_request=process_request,
+            process_response=process_response,
             max_size=None
         ) as server:
             self._server = server  # 保存 server 引用，用于外部关闭

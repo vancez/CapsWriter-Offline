@@ -37,7 +37,8 @@ class MessageBuilder:
         context_manager: Any = None,
         image_data: Optional[str] = None,
         hotwords: Optional[List[Tuple[str, float]]] = None,
-        selection_text: str = ""
+        selection_text: str = "",
+        input_box_text: str = ""
     ) -> List[Dict]:
         """
         构建 LLM 请求消息
@@ -49,6 +50,7 @@ class MessageBuilder:
             image_data: 图片数据（base64 编码）
             hotwords: 匹配的热词列表 [(热词, 分数), ...]
             selection_text: 用户选中的文字
+            input_box_text: 焦点输入框的结构化上下文（含光标位置 / 选区与前后文）
 
         Returns:
             完整的消息列表
@@ -86,10 +88,15 @@ class MessageBuilder:
                 logger.error(f"[ERROR] hotwords details: {[(type(hw), hw) for hw in hotwords[:5]]}")
                 raise
 
-        # 3.2 选中文字
+        # 3.2 焦点输入框上下文（光标前/选中待替换/光标后）
+        if input_box_text:
+            context_parts.append(input_box_text)
+            logger.debug("[消息构建] 已添加输入框上下文")
+
+        # 3.3 选中文字
         if selection_text:
-             context_parts.append(f"{role_config.prompt_prefix_selection}{selection_text}")
-             logger.debug(f"[消息构建] 已添加选中文字")
+            context_parts.append(f"{role_config.prompt_prefix_selection}{selection_text}")
+            logger.debug(f"[消息构建] 已添加选中文字")
 
         # 3.4 最终组装
         context_str = "\n\n".join(context_parts)

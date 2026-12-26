@@ -60,5 +60,10 @@ class MicRunner:
         from ..output import ResultProcessor
         self.processor = ResultProcessor(self.app)
         await self.processor.start()
+
+        # 密钥校验失败后已停止自动重连：保持事件循环与托盘存活，便于用户查看提示或右键重启/退出
+        if getattr(self.ws_manager, 'auth_failed', False):
+            logger.warning("因密钥校验失败已停止重连，等待用户修改配置后重启或退出客户端")
+            await asyncio.Event().wait()
             
 

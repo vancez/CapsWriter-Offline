@@ -4,6 +4,7 @@ Toast 窗口基础模块
 提供 Toast 窗口的抽象基类和通用工具函数。
 """
 import logging
+import sys
 import tkinter as tk
 from tkinter import font
 from typing import Optional, Callable, Union
@@ -87,10 +88,16 @@ class ToastWindowBase(ABC):
         streaming: bool,
         stop_callback: Optional[Callable[[], None]],
         markdown_enabled: bool,
-        editable: bool = False
+        editable: bool = False,
+        alpha: float = 1.0,
+        auto_width: bool = False,
+        anchor: str = 'center',
+        anchor_rect: Optional[tuple] = None,
+        corner_radius: int = 0,
+        pause_on_hover: bool = True
     ) -> None:
         """初始化 Toast 窗口基类
-        
+
         Args:
             parent_root: 父窗口（Tk 主窗口）
             text: 初始文本内容
@@ -99,12 +106,18 @@ class ToastWindowBase(ABC):
             bg: 背景颜色
             fg: 前景色（文字颜色）
             duration: 自动关闭时长（毫秒）
-            initial_width: 初始宽度，0-1 为屏幕比例，>1 为像素值
+            initial_width: 初始宽度，0-1 为屏幕比例，>1 为像素值（auto_width=True 时作为最大宽度）
             initial_height: 初始高度，0 表示自动计算
             streaming: 是否为流式输出模式
             stop_callback: 窗口关闭时的回调函数
             markdown_enabled: 是否启用 Markdown 渲染
             editable: Markdown 渲染后是否允许编辑
+            alpha: 窗口不透明度（0-1，1 为不透明）
+            auto_width: 是否按内容自适应宽度
+            anchor: 初始定位方式：'center' 屏幕中央，'caret' 输入光标附近
+            anchor_rect: 输入光标的屏幕矩形 (left, top, right, bottom)，anchor='caret' 时使用
+            corner_radius: 圆角半径（像素，0 为直角）
+            pause_on_hover: 鼠标悬停时是否暂停自动关闭
         """
         # 保存基本属性
         self.parent_root = parent_root
@@ -115,43 +128,182 @@ class ToastWindowBase(ABC):
         self.duration = duration
         self.initial_width = initial_width
         self.initial_height = initial_height
-        
+        self.alpha = alpha
+        self.auto_width = auto_width
+        self.anchor = anchor
+        self.anchor_rect = anchor_rect
+        self.corner_radius = corner_radius
+        self.pause_on_hover = pause_on_hover
+
         # 状态标志
         self.pause = False
         self.mouse_inside = False
         self.timer_id: Optional[str] = None
-        
+
         # 拖动位置
         self.x = 0
         self.y = 0
-        
+
         # 保存完整文本和样式配置（用于 Markdown 渲染）
         self.full_text = text
         self.font_size = font_size
         self.font_family = font_family if font_family else DEFAULT_FONT_FAMILY
         self.bg = bg
         self.fg = fg
-        
+
         # 创建窗口
         self.window = tk.Toplevel(parent_root)
         self.window.hang_on = False
-        
+
         # 设置窗口属性
         self.window.overrideredirect(True)  # 无边框模式
         self.window.attributes('-topmost', True)  # 保持置顶
         self.window.configure(bg=bg)
         self.window.resizable(True, True)
         self.window.pack_propagate(False)
-        
+
+        # 圆角抗锯齿分层外壳（Windows）：Tk 原生只能用窗口区域裁剪，圆角有锯齿；
+        # 宿主窗口只负责布局与交互，画面由独立分层窗口呈现
+        self._shell = None
+        self._host_hwnd = 0
+        self._shape_refresh_pending = False
+        self._shape_refreshing = False
+        if corner_radius > 0 and sys.platform == 'win32':
+            try:
+                from .layered_shell import LayeredShell, get_wrapper_hwnd
+                self._host_hwnd = get_wrapper_hwnd(self.window)
+                self._shell = LayeredShell(self._host_hwnd)
+                # 宿主窗口设为接近全透明（alpha=1/255），肉眼不可见但仍可接收鼠标/键盘事件
+                # （外壳带 WS_EX_TRANSPARENT，鼠标会穿透到宿主；不能用 0.0，那样会被系统跳过命中测试）
+                self.window.attributes('-alpha', 1.0 / 255.0)
+            except Exception as e:
+                logger.debug(f"创建圆角分层外壳失败，退回裁剪区域圆角: {e}")
+                self._shell = None
+                self._host_hwnd = 0
+
+        # 半透明（没有使用分层外壳时由 Tk 自身处理）
+        if self._shell is None and 0 < alpha < 1:
+            try:
+                self.window.attributes('-alpha', alpha)
+            except tk.TclError:
+                pass
+
         # 绑定通用事件
         self._bind_common_events()
-        
+
         # 显示窗口
         self.window.deiconify()
-        
+
         # 如果不是流式模式，设置定时销毁
         if not self.streaming:
             self._start_destroy_timer()
+
+    def _apply_rounded_corners(self) -> None:
+        """应用圆角：优先用抗锯齿分层外壳；不可用时退回 DWM / 窗口区域裁剪兜底"""
+        radius = self.corner_radius
+        if radius <= 0:
+            return
+        if self._shell is not None:
+            self._request_shape_refresh()
+            return
+        try:
+            import ctypes
+            self.window.update_idletasks()
+            width = self.window.winfo_width()
+            height = self.window.winfo_height()
+            if width <= 1 or height <= 1:
+                return
+
+            inner_hwnd = self.window.winfo_id()
+            wrapper = ctypes.windll.user32.GetParent(inner_hwnd) or inner_hwnd
+
+            # Windows 11：优先使用 DWM 原生圆角（抗锯齿效果更好）
+            dwm_ok = False
+            try:
+                corner_pref = ctypes.c_int(2)  # DWMWCP_ROUND
+                res = ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    wrapper, 33, ctypes.byref(corner_pref), ctypes.sizeof(corner_pref)
+                )
+                dwm_ok = (res == 0)
+            except Exception:
+                pass
+
+            if not dwm_ok:
+                # Windows 10：用圆角矩形区域裁剪窗口
+                gdi32 = ctypes.windll.gdi32
+                rgn = gdi32.CreateRoundRectRgn(
+                    0, 0, width + 1, height + 1, radius * 2, radius * 2
+                )
+                if rgn:
+                    # SetWindowRgn 成功后区域由系统管理，不能再手动释放
+                    ctypes.windll.user32.SetWindowRgn(wrapper, rgn, True)
+        except Exception as e:
+            logger.debug(f"设置窗口圆角失败: {e}")
+
+    def _request_shape_refresh(self) -> None:
+        """请求刷新分层外壳（用短定时器合并同一轮事件循环内的多次更新）
+
+        不能直接用 after_idle：Tk 控件重绘本身也在 idle 阶段执行，
+        idle 回调里调用 update() 不会嵌套执行其他 idle 回调，会抓到旧画面。
+        """
+        if self._shell is None or self._shape_refresh_pending:
+            return
+        self._shape_refresh_pending = True
+        try:
+            self.window.after(1, self._refresh_shape)
+        except tk.TclError:
+            self._shape_refresh_pending = False
+
+    def _refresh_shape(self) -> None:
+        """抓取宿主窗口当前画面并更新分层外壳（抗锯齿圆角 + 全局透明度）"""
+        shell = self._shell
+        if shell is None:
+            self._shape_refresh_pending = False
+            return
+        if self._shape_refreshing:
+            # 刷新过程中再次收到请求：保留 pending 标记，本轮结束后再刷新一次
+            return
+        self._shape_refresh_pending = False
+        self._shape_refreshing = True
+        try:
+            if not self.window.winfo_exists():
+                return
+            # 先让 Tk 完成映射/重绘，否则 PrintWindow 可能抓到空白或旧画面
+            self.window.update_idletasks()
+            self.window.update()
+            w = self.window.winfo_width()
+            h = self.window.winfo_height()
+            if w <= 1 or h <= 1:
+                return
+            shell.update(self._host_hwnd, w, h, self.corner_radius, self.alpha)
+        except tk.TclError:
+            pass
+        except Exception as e:
+            logger.debug(f"刷新圆角分层外壳失败: {e}")
+        finally:
+            self._shape_refreshing = False
+            if self._shape_refresh_pending:
+                self._shape_refresh_pending = False
+                self._request_shape_refresh()
+
+    def _sync_shell_position(self) -> None:
+        """窗口移动后同步分层外壳位置"""
+        if self._shell is None:
+            return
+        try:
+            if self.window.winfo_exists():
+                self._shell.sync_position(self._host_hwnd)
+        except Exception:
+            pass
+
+    def _destroy_shell(self) -> None:
+        """销毁分层外壳（幂等）"""
+        shell, self._shell = self._shell, None
+        if shell is not None:
+            try:
+                shell.destroy()
+            except Exception:
+                pass
 
     def _bind_common_events(self) -> None:
         """绑定通用事件（拖动、鼠标进入/离开、滚轮、ESC、复制）"""
@@ -165,6 +317,24 @@ class ToastWindowBase(ABC):
         self.window.bind('<Button-4>', self._on_mouse_wheel)  # Linux 向上滚动
         self.window.bind('<Button-5>', self._on_mouse_wheel)  # Linux 向下滚动
         self.window.bind('<Control-c>', self._on_copy)        # Ctrl+C 复制
+        # 窗口销毁时释放圆角分层外壳（add='+' 避免覆盖外部绑定的 Destroy 回调）
+        self.window.bind('<Destroy>', self._on_window_destroy, add='+')
+        # 窗口实际移动后同步外壳位置（Tk 的 geometry 请求在事件循环中才真正生效）
+        self.window.bind('<Configure>', self._on_window_configure, add='+')
+
+    def _on_window_destroy(self, event: tk.Event = None) -> None:
+        """窗口销毁事件：释放圆角分层外壳（忽略子控件销毁冒泡到顶层的事件）"""
+        if event is not None and event.widget is not self.window:
+            return
+        self._destroy_shell()
+
+    def _on_window_configure(self, event: tk.Event = None) -> None:
+        """窗口尺寸/位置变化事件：同步外壳位置（内容变化由各窗口更新后主动刷新）"""
+        if self._shell is None:
+            return
+        if event is not None and event.widget is not self.window:
+            return
+        self._sync_shell_position()
 
     def _calculate_actual_width(self) -> int:
         """计算实际窗口宽度
@@ -208,6 +378,8 @@ class ToastWindowBase(ABC):
 
     def _on_mouse_enter(self, event: tk.Event) -> None:
         """鼠标进入窗口，暂停自动关闭计时器"""
+        if not self.pause_on_hover:
+            return
         self.mouse_inside = True
         if self.timer_id:
             self.window.after_cancel(self.timer_id)
@@ -215,6 +387,8 @@ class ToastWindowBase(ABC):
 
     def _on_mouse_leave(self, event: tk.Event) -> None:
         """鼠标离开窗口，恢复自动关闭计时器"""
+        if not self.pause_on_hover:
+            return
         self.mouse_inside = False
         if not self.streaming:
             self._start_destroy_timer()
@@ -236,6 +410,7 @@ class ToastWindowBase(ABC):
         x = self.window.winfo_x() + deltax
         y = self.window.winfo_y() + deltay
         self.window.geometry(f"+{x}+{y}")
+        self._sync_shell_position()
 
     def _on_mouse_wheel(self, event: tk.Event) -> str:
         """滚轮调整窗口垂直位置
@@ -282,11 +457,13 @@ class ToastWindowBase(ABC):
                 target_y = max(current_y - SCROLL_STEP, top_limit)
                 if target_y != current_y:
                     self.window.geometry(f"+{self.window.winfo_x()}+{int(target_y)}")
+                    self._sync_shell_position()
             elif not is_scroll_up and can_scroll_down:
                 # 向下滚动（增加 y）
                 target_y = min(current_y + SCROLL_STEP, bottom_limit)
                 if target_y != current_y:
                     self.window.geometry(f"+{self.window.winfo_x()}+{int(target_y)}")
+                    self._sync_shell_position()
 
             return "break"
         except tk.TclError as e:
@@ -363,6 +540,7 @@ class ToastWindowBase(ABC):
                 if self.timer_id:
                     self.window.after_cancel(self.timer_id)
                     self.timer_id = None
+                self._destroy_shell()
                 self.window.destroy()
         except tk.TclError:
             # 窗口可能已被销毁
@@ -482,6 +660,7 @@ class ToastWindowBase(ABC):
             # 更新布局后再次测量
             self.window.update()
             self.window.update_idletasks()
+            self._apply_rounded_corners()
 
             logger.info(f"Markdown 窗口: {final_w}x{final_h} (内容: {content_height}px, 系数: {margin_coefficient:.2f})")
 

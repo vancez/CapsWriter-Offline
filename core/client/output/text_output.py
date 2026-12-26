@@ -44,16 +44,18 @@ class TextOutput:
     """
     
     @staticmethod
-    def strip_punc(text: str) -> str:
+    def strip_punc(text: str, force_strip: bool = False) -> str:
         """
         消除末尾最后一个标点
 
         语义字符数不超过 trash_punc_thresh 时去除末尾标点，
         超过时保留标点（长句正常说话场景）。
-        在 trash_punc_apps 指定的应用中，不受阈值限制，必定去除。
+        在 trash_punc_apps 指定的应用中，或 force_strip=True（如句中插入/替换）时，
+        不受阈值限制，必定去除。
 
         Args:
             text: 原始文本
+            force_strip: 是否强制去除末尾标点
 
         Returns:
             处理后的文本
@@ -62,8 +64,7 @@ class TextOutput:
             return text
 
         # 检查是否在强制去标点的应用中
-        force_strip = False
-        if Config.trash_punc_apps:
+        if not force_strip and Config.trash_punc_apps:
             process_name = get_active_window_info().get('process_name', '').lower()
             if any(app.lower() == process_name for app in Config.trash_punc_apps):
                 force_strip = True

@@ -146,7 +146,7 @@ class LLMHandler:
         """
         return self.role_detector.detect(text)
 
-    def process(self, role_config: RoleConfig, content: str, matched_hotwords=None, callback=None) -> Tuple[str, int, float]:
+    def process(self, role_config: RoleConfig, content: str, matched_hotwords=None, callback=None, input_context=None) -> Tuple[str, int, float]:
         """执行实际的 LLM 模型调用（内部方法）
 
         Args:
@@ -154,6 +154,7 @@ class LLMHandler:
             content: 去除前缀后的输入内容
             matched_hotwords: [(hotword, score), ...] 来自 hot_phoneme 的检索结果
             callback: 流式输出的回调函数
+            input_context: 焦点输入框上下文快照 InputBoxContext（可选）
 
         Returns:
             (处理后的文本, 输出token数, 生成时间秒)
@@ -168,15 +169,30 @@ class LLMHandler:
         context_manager = self.context_managers.get(role_name) if role_config.enable_history else None
         if context_manager:
             logger.debug(f"角色 '{role_name}' 启用历史，当前历史条数: {len(context_manager.history)}")
-        
-        # 获取选中文字（如果启用）
-        selection_text = get_selected_text(role_config, self.app.state)
-        
+
+        # 构建焦点输入框上下文（含光标位置 / 选中待替换 / 前后文）
+        input_box_text = ""
+        has_input_selection = False
+        if role_config.enable_read_input_box and input_context is not None and input_context.has_text:
+            input_box_text = input_context.format_for_llm(
+                max_before=getattr(role_config, 'input_box_before_max_length', 300),
+                max_selected=getattr(role_config, 'input_box_selected_max_length', 300),
+                max_after=getattr(role_config, 'input_box_after_max_length', 200),
+            )
+            has_input_selection = bool(input_context.has_selection and input_context.selected_text)
+
+        # 获取选中文字：若已通过只读 UIA/Win32 拿到输入框选区，跳过 Ctrl+C 避免干扰剪贴板和选区
+        if has_input_selection:
+            selection_text = ""
+        else:
+            selection_text = get_selected_text(role_config, self.app.state)
+
         # 构建消息
         messages = self.message_builder.build_messages(
             role_config, content, context_manager,
             hotwords=matched_hotwords,
-            selection_text=selection_text
+            selection_text=selection_text,
+            input_box_text=input_box_text,
         )
         
         # 使用 LLM 处理引擎执行请求
@@ -193,14 +209,16 @@ class LLMHandler:
 
         return result_text, token_count, gen_time
 
-    async def process_and_output(self, text: str, paste: bool = None, matched_hotwords=None) -> Optional[LLMResult]:
+    async def process_and_output(self, text: str, paste: bool = None, matched_hotwords=None, stream_callback=None, input_context=None) -> Optional[LLMResult]:
         """
         统一入口：处理输入文本并根据配置执行输出（打字或弹屏）
-        
+
         Args:
             text: 待润色的完整原始文本（含可能的前缀）
             paste: 是否强制使用粘贴模式（None 则遵循配置）
             matched_hotwords: 潜在热词列表
+            stream_callback: 流式润色回调（每个增量片段调用一次），用于状态 Toast 实时显示
+            input_context: 焦点输入框上下文快照 InputBoxContext（可选）
         """
         import time
         from .llm_output_typing import handle_typing_mode, output_text
@@ -230,9 +248,14 @@ class LLMHandler:
 
         # 4. 根据输出模式分发处理
         if role_config.output_mode == 'toast':
-            result, token_count, gen_time = await handle_toast_mode(self, text, role_config, matched_hotwords, content)
+            result, token_count, gen_time = await handle_toast_mode(
+                self, text, role_config, matched_hotwords, content, input_context=input_context
+            )
         else: # typing
-            result, token_count, gen_time = await handle_typing_mode(self, text, paste, matched_hotwords, role_config, content)
+            result, token_count, gen_time = await handle_typing_mode(
+                self, text, paste, matched_hotwords, role_config, content,
+                stream_callback=stream_callback, input_context=input_context
+            )
 
         # 5. 后置处理
         # 更新全局状态（即便是中断了，也记录已经输出的部分）
