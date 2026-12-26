@@ -172,7 +172,3 @@
    |-- DiaryWriter 日记归档 + UDP 广播识别结果
 ```
 
-## 用户偏好 (User Preferences)
-- **语言**: 中文 (Chinese)，总结、Plan、WalkThrough、注释都要用中文。
-- **环境**: 项目使用 `uv` 管理依赖（`.venv` 为 Python 3.14），可执行 `uv run ...` 或直接使用 `.venv/Scripts/python.exe`。安装运行目录位于上级目录 `D:\CapsWriter-Offline`（PyInstaller `noarchive=True` Python 3.13 环境，加载外置 `core/` 与 `config_*.py`）。所有的临时 Python 测试脚本写到独立脚本文件再运行（已被 `test_*.py` 忽略），用完无需删除。
-
