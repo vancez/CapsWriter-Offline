@@ -67,6 +67,8 @@ _MAX_WIN32_TEXT_LEN = 200_000
 _CLEAN_SPECIAL_RE = re.compile(r'[\ufffc\u200b\u200c\u200d\ufeff]')
 _MULTI_SPACE_RE = re.compile(r'[ \t]+')
 _MULTI_NEWLINE_RE = re.compile(r'\n{3,}')
+# 过滤可能破坏 Qwen3-ASR / FunASR ChatML 模板的特殊控制标记
+_CHATML_SPECIAL_RE = re.compile(r'<\|?(?:im_start|im_end|audio_start|audio_end|asr_text)\|?>')
 
 
 # ==================== 数据结构 ====================
@@ -109,10 +111,10 @@ class InputBoxContext:
         max_after: int = 100,
     ) -> str:
         """
-        格式化为适合 ASR 模型（Qwen3-ASR / Fun-ASR-Nano）的紧凑上下文。
+        格式化为适合 ASR 模型（Qwen3-ASR / Fun-ASR-Nano）的纯文本上下文。
 
-        保持简洁并带简短标签，避免 Qwen3-ASR 将输入框原文误解为系统指令，
-        同时控制长度避免挤占模型 n_ctx。
+        不添加“光标前：/光标后：/选中待替换：”等人工标签，避免 Qwen3-ASR 在短音频
+        或静音起拍时把标签文字一并复读输出；同时清除可能干扰模板的 ChatML 特殊标记。
         """
         if not self.has_text:
             return ''
@@ -121,14 +123,10 @@ class InputBoxContext:
         selected = _compact_single_line(self.selected_text, max_selected, from_tail=False)
         after = _compact_single_line(self.text_after, max_after, from_tail=False)
 
-        parts = []
-        if before:
-            parts.append(f'光标前：{before}')
-        if selected:
-            parts.append(f'选中待替换：{selected}')
-        if after:
-            parts.append(f'光标后：{after}')
-        return '；'.join(parts)
+        parts = [p for p in (before, selected, after) if p]
+        merged = ' '.join(parts)
+        merged = _CHATML_SPECIAL_RE.sub(' ', merged)
+        return _MULTI_SPACE_RE.sub(' ', merged).strip()
 
     def format_for_llm(
         self,
@@ -719,6 +717,24 @@ def _query_uia_sync(
                         ctx.text_before, ctx.text_after = _extract_before_after_from_range(
                             active_rng, doc_rng, max_before, max_after
                         )
+                        # 空富文本框（如 Lexical / Chromium contenteditable）的占位提示文字常以
+                        # text_after 形式暴露；若与控件自身 Name / HelpText 完全一致则过滤
+                        if (
+                            not ctx.text_before.strip()
+                            and not ctx.selected_text.strip()
+                            and ctx.text_after.strip()
+                        ):
+                            after_s = ctx.text_after.strip()
+                            for prop_idx in (23, 31):  # CurrentName / CurrentHelpText
+                                bptr = ctypes.c_void_p()
+                                if _com_call(
+                                    el, prop_idx, ctypes.c_long,
+                                    [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(bptr)
+                                ) == 0 and bptr.value:
+                                    prop_val = _clean_text(_bstr_to_str(bptr.value)).strip()
+                                    if prop_val and prop_val == after_s:
+                                        ctx.text_after = ''
+                                        break
                         ctx.source = 'uia_text'
                     elif doc_rng:
                         doc_text = _clean_text(_range_text(doc_rng, 4096))
@@ -783,15 +799,31 @@ class _UIAWorker:
         self._thread.start()
 
     def _run(self) -> None:
-        ole32 = ctypes.windll.ole32
-        ole32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED
-        clsid = _make_guid(_CLSID_CUIAutomation)
-        iid = _make_guid(_IID_IUIAutomation)
-        uia = ctypes.c_void_p()
-        hr = ole32.CoCreateInstance(
-            ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(uia)
-        )
-        if hr != 0 or not uia:
+        uia = None
+        try:
+            # 使用独立 WinDLL 实例，避免与 audio_mute 等模块共享 ctypes.windll.ole32 的 argtypes
+            ole32 = ctypes.WinDLL('ole32')
+            ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            ole32.CoInitializeEx.restype = ctypes.c_long
+            ole32.CoCreateInstance.argtypes = [
+                ctypes.POINTER(_GUID),
+                ctypes.c_void_p,
+                ctypes.c_ulong,
+                ctypes.POINTER(_GUID),
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            ole32.CoCreateInstance.restype = ctypes.c_long
+
+            ole32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED
+            clsid = _make_guid(_CLSID_CUIAutomation)
+            iid = _make_guid(_IID_IUIAutomation)
+            uia_ptr = ctypes.c_void_p()
+            hr = ole32.CoCreateInstance(
+                ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(uia_ptr)
+            )
+            if hr == 0 and uia_ptr:
+                uia = uia_ptr
+        except Exception:
             uia = None
 
         while True:

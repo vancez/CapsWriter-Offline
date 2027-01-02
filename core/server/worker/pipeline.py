@@ -11,6 +11,7 @@ import copy
 import re
 import time
 import numpy as np
+from rich.markup import escape as rich_escape
 from core.server.state import WorkerState, console
 from core.server.schema import Task, Result
 from core.server.formatter import TextFormatter
@@ -27,6 +28,99 @@ from core.server.merger import (
     process_tokens_safely,
     tokens_to_text,
 )
+
+
+# 上下文复读幻觉检测（Qwen3-ASR 等自回归模型在静音/极短音频下可能复读 system 上下文）
+_ECHO_NORM_RE = re.compile(r'[\s\u3000，。？！、,.?!:：；;""\'\'（）()\[\]【】\-—…·]+')
+_CONTEXT_LABEL_RE = re.compile(r'(?:光标前|光标后|选中待替换)\s*[：:]')
+
+
+def _normalize_for_echo(text: str) -> str:
+    return _ECHO_NORM_RE.sub('', text or '').lower()
+
+
+def _estimate_speech_units(norm_text: str) -> float:
+    """估算归一化文本对应的近似音节/字数（中文按 1 字，英文按约 3.5 字符 1 音节）"""
+    if not norm_text:
+        return 0.0
+    cjk = sum(1 for c in norm_text if '\u4e00' <= c <= '\u9fff')
+    other = len(norm_text) - cjk
+    return cjk + other / 3.5
+
+
+def _is_context_echo(text: str, context: str, audio_duration: float) -> bool:
+    """判断 ASR 输出是否疑似复读了传入的 system 上下文"""
+    if not text or not context:
+        return False
+
+    # 1. 兼容旧版客户端：输出中出现与上下文相同的人工标签（如“光标前：”“光标后：”）
+    if _CONTEXT_LABEL_RE.search(text) and _CONTEXT_LABEL_RE.search(context):
+        return True
+
+    norm_out = _normalize_for_echo(text)
+    norm_ctx = _normalize_for_echo(context)
+    if not norm_out or not norm_ctx:
+        return False
+
+    units = _estimate_speech_units(norm_out)
+    rate = units / max(audio_duration, 0.1)
+
+    # 2. 完整复读上下文，或把整段上下文拼在了识别结果最前面
+    if len(norm_out) >= 4 and norm_out == norm_ctx:
+        return True
+    if len(norm_ctx) >= 4 and norm_out.startswith(norm_ctx):
+        return True
+
+    # 3. 复读了上下文的前缀（常见于短音频/静音起拍时模型逐字抄写 system 开头）
+    if norm_ctx.startswith(norm_out):
+        if len(norm_out) >= 6 or (len(norm_out) >= 3 and (rate > 7.0 or audio_duration <= 0.6)):
+            return True
+
+    # 4. 复读了上下文中的连续片段且语速物理上不可能（如 0.45s 说了十几个字）
+    if norm_out in norm_ctx and len(norm_out) >= 4 and rate > 8.0:
+        return True
+
+    return False
+
+
+def _should_accept_no_context_retry(
+    orig_text: str,
+    retry_text: str,
+    context: str,
+    audio_duration: float,
+) -> bool:
+    """比较带上下文输出与无上下文重解码结果，确认是否确实为上下文幻觉"""
+    if _CONTEXT_LABEL_RE.search(orig_text) and _CONTEXT_LABEL_RE.search(context):
+        return True
+
+    norm_orig = _normalize_for_echo(orig_text)
+    norm_retry = _normalize_for_echo(retry_text)
+    norm_ctx = _normalize_for_echo(context)
+
+    # 无上下文重解码为空 -> 原输出基本确定是静音幻觉
+    if not norm_retry:
+        return True
+
+    # 原输出开头拼进了整段上下文（后面还跟着实际语音），而无上下文重解码没有 -> 明确是上下文前缀泄露
+    if (
+        len(norm_ctx) >= 4
+        and len(norm_orig) > len(norm_ctx)
+        and norm_orig.startswith(norm_ctx)
+        and not norm_retry.startswith(norm_ctx)
+    ):
+        return True
+
+    orig_units = _estimate_speech_units(norm_orig)
+    retry_units = _estimate_speech_units(norm_retry)
+    orig_rate = orig_units / max(audio_duration, 0.1)
+
+    # 原输出语速物理上不可能，或长度远大于无上下文真实音频内容 -> 确认是复读上下文
+    if orig_rate > 8.0 and retry_units < orig_units:
+        return True
+    if orig_units >= retry_units * 1.8 + 2.0:
+        return True
+
+    return False
 
 
 class TaskPipeline:
@@ -49,21 +143,35 @@ class TaskPipeline:
 
     # ========== 实时中间预览 ==========
 
+    def _record_decode_sample(self, audio_duration: float, decode_time: float) -> None:
+        """记录有效解码耗时采样点（仅保留音频 >= 0.8s 的点，避免短音频挤掉有效样本）"""
+        if audio_duration < 0.8 or decode_time < 0:
+            return
+        self._partial_points.append((audio_duration, decode_time))
+        if len(self._partial_points) > 8:
+            self._partial_points.pop(0)
+
     def _estimate_partial_cost(self, audio_duration: float) -> float:
         """估算给定音频时长下预览解码的耗时（秒）
 
-        用最近的有效采样点（音频时长 >= 0.8s）做线性拟合：耗时 ≈ 固定开销 + 实时率 × 时长。
-        过短音频（如首次 0.5s 预览）的耗时主要被模型/显卡冷启动与固定开销主导，不代表
-        真实速度，不参与拟合，也不在其上做限流判断。
+        用最近的有效采样点（音频时长 >= 0.8s）估计耗时：
+        - 样本时长跨度足够（>= 0.8s）时做线性拟合 `intercept + slope * d`；
+        - 若截距为负或样本时长过于聚集（跨度 < 0.8s，如 1.50s 与 1.55s），
+          退化为过原点的最小二乘拟合 `rtf * d`，避免微小抖动被放大成极端斜率并锁死后续预览。
         """
-        pts = self._partial_points
-        if not pts:
-            return 0.0
-
-        valid = [(d, c) for d, c in pts if d >= 0.8]
+        valid = [(d, c) for d, c in self._partial_points if d >= 0.8]
         if len(valid) < 2:
             # 有效采样不足，暂不限制（先多跑几次预览收集数据）
             return 0.0
+
+        def _origin_slope(points) -> float:
+            denom_sq = sum(d * d for d, _ in points)
+            return sum(d * c for d, c in points) / denom_sq if denom_sq > 1e-6 else 0.0
+
+        span = max(d for d, _ in valid) - min(d for d, _ in valid)
+        if span < 0.8:
+            # 样本时长几乎重合，不做截距自由的线性回归，直接用过原点实时率估算
+            return _origin_slope(valid) * audio_duration
 
         n = len(valid)
         mean_d = sum(d for d, _ in valid) / n
@@ -76,8 +184,13 @@ class TaskPipeline:
         if slope <= 0:
             # 耗时基本不随时长增长（固定开销为主），按实测最大耗时保守估计
             return max(c for _, c in valid)
-        intercept = max(0.0, mean_c - slope * mean_d)
-        return intercept + slope * audio_duration
+
+        raw_intercept = mean_c - slope * mean_d
+        if raw_intercept < 0:
+            # 截距为负时直接 clamp 到 0 会凭空抬高整条直线，改为过原点重新拟合
+            return _origin_slope(valid) * audio_duration
+
+        return raw_intercept + slope * audio_duration
 
     def should_run_partial(self, task: Task) -> bool:
         """判断是否值得执行中间预览：预计耗时过长则跳过，保护最终结果延迟"""
@@ -120,15 +233,19 @@ class TaskPipeline:
             # 合并已提交片段的文本与当前快照的预览文本
             segment_text = stream.result.text.replace('@@', '').strip()
             segment_text = re.sub(r'\s+', ' ', segment_text)
-            preview.text = merge_by_text(base.text, segment_text)
-
             audio_duration = len(samples) / task.samplerate
+            if task.context and _is_context_echo(segment_text, task.context, audio_duration):
+                logger.debug(
+                    f"中间预览疑似复读上下文，已忽略: 时长={audio_duration:.2f}s, 文本={segment_text[:40]}"
+                )
+                preview.text = base.text
+            else:
+                preview.text = merge_by_text(base.text, segment_text)
+
             preview.duration = base.duration + audio_duration
 
-            # 记录实测耗时，供自适应跳过逻辑使用（仅保留最近几个采样点）
-            self._partial_points.append((audio_duration, decode_time))
-            if len(self._partial_points) > 6:
-                self._partial_points.pop(0)
+            # 记录实测耗时，供自适应跳过逻辑使用（仅保留 >= 0.8s 的有效采样点）
+            self._record_decode_sample(audio_duration, decode_time)
 
             logger.debug(
                 f"中间预览: 时长={audio_duration:.2f}s, 解码={decode_time:.3f}s, "
@@ -183,9 +300,21 @@ class TaskPipeline:
                 return result
 
             # 3. 执行识别推理
+            t_decode_start = time.perf_counter()
             stream = self.recognizer.create_stream()
             stream.accept_waveform(task.samplerate, samples)
             self.recognizer.decode_stream(stream, context=task.context, language=task.language)
+            self._record_decode_sample(len(samples) / task.samplerate, time.perf_counter() - t_decode_start)
+
+            # 打印完整发到 ASR 模型的数据（Prompt / 上下文）
+            asr_prompt = getattr(stream.result, 'prompt', '')
+            if asr_prompt:
+                logger.info(f"ASR 模型完整输入:\n{'-' * 40}\n{asr_prompt}\n{'-' * 40}")
+                indented_prompt = '\n'.join(f'    {line}' for line in asr_prompt.splitlines())
+                console.print(f'\033[0G  模型输入：\n[dim]{rich_escape(indented_prompt)}[/dim]', soft_wrap=True)
+            elif task.context:
+                logger.info(f"收到上下文（当前引擎未拼入 Prompt）：{task.context}")
+                console.print(f'\033[0G  收到上下文：[dim]{rich_escape(task.context)}[/dim]', soft_wrap=True)
 
             # 更新基础时序
             result.time_start, result.time_submit = task.time_start, task.time_submit
@@ -193,8 +322,27 @@ class TaskPipeline:
 
             # 4. 路径 A: 简单文本拼接 (主要用于实时回显)
             asr_raw_text = stream.result.text
+            audio_duration = len(samples) / task.samplerate
+            if task.context and _is_context_echo(asr_raw_text, task.context, audio_duration):
+                retry_stream = self.recognizer.create_stream()
+                retry_stream.accept_waveform(task.samplerate, samples)
+                self.recognizer.decode_stream(retry_stream, context="", language=task.language)
+                retry_text = retry_stream.result.text
+                if _should_accept_no_context_retry(asr_raw_text, retry_text, task.context, audio_duration):
+                    logger.warning(
+                        f"检测到 ASR 复读上下文（{asr_raw_text!r}），"
+                        f"已去掉上下文重解码 -> {retry_text!r}"
+                    )
+                    console.print(
+                        f'\033[0G  [yellow]去上下文重解码[/yellow]：'
+                        f'[dim]{rich_escape(asr_raw_text)}[/dim] -> [cyan]{rich_escape(retry_text)}[/cyan]',
+                        soft_wrap=True,
+                    )
+                    stream = retry_stream
+                    asr_raw_text = retry_text
+
             logger.info(f'模型输出：{asr_raw_text}')
-            console.print(f'\033[0G  模型输出：[cyan]{asr_raw_text}', soft_wrap=True)
+            console.print(f'\033[0G  模型输出：[cyan]{rich_escape(asr_raw_text)}', soft_wrap=True)
             self._process_simple_merge(result, asr_raw_text)
 
             # 5. 路径 B: 对齐增强 (仅针对文件任务)

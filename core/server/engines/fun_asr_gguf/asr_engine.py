@@ -69,6 +69,7 @@ class FunASREngine(BaseASREngine):
         stream.result.text = res.text
         stream.result.tokens = list(res.tokens)
         stream.result.timestamps = list(res.timestamps)
+        stream.result.prompt = getattr(res, 'prompt', '')
 
     def update_hotwords(self, hotwords: List[str]):
         """更新热词（透传至模型层）"""

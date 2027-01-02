@@ -81,6 +81,7 @@ class InferencePipeline:
         reporter.print("=" * 70)
         full_embd = np.concatenate([p_embd, audio_embd.astype(np.float32), s_embd], axis=0)
         n_input_tokens = full_embd.shape[0]
+        full_prompt = f"{p_text}<AUDIO: {audio_embd.shape[0]} tokens>{self.models.prompt_builder.SUFFIX_PROMPT}"
 
         # 5. LLM 解码循环：若熔断则加温重试（总共最多解码7次，最后的温度是2.1）
         llm_res = None
@@ -114,13 +115,13 @@ class InferencePipeline:
         reporter.print(f"    结果预览: {preview}")
 
         # Set stream result
-        stream.set_result(text=text, timestamps=timestamps, tokens=tokens)
+        stream.set_result(text=text, timestamps=timestamps, tokens=tokens, prompt=full_prompt)
         
         return DecodeResult(
             text=text, ctc_results=ctc_results, aligned=aligned,
             audio_embd=audio_embd, n_prefix=n_p, n_suffix=n_s,
             n_gen=llm_res.n_gen, timings=timings, hotwords=hotwords,
-            is_aborted=llm_res.is_aborted
+            is_aborted=llm_res.is_aborted, prompt=full_prompt
         )
 
 

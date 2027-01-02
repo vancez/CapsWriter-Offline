@@ -24,6 +24,7 @@ class RecognitionResult:
     text: str = ""
     timestamps: List[float] = field(default_factory=list)
     tokens: List[str] = field(default_factory=list)
+    prompt: str = ""
 
 
 @dataclass
@@ -60,12 +61,13 @@ class RecognitionStream:
             self._result = RecognitionResult()
         return self._result
 
-    def set_result(self, text: str, timestamps: List[float] = None, tokens: List[str] = None):
+    def set_result(self, text: str, timestamps: List[float] = None, tokens: List[str] = None, prompt: str = ""):
         """设置识别结果（内部使用）"""
         self._result = RecognitionResult(
             text=text,
             timestamps=timestamps or [],
-            tokens=tokens or []
+            tokens=tokens or [],
+            prompt=prompt,
         )
 
 
@@ -253,6 +255,7 @@ class DecodeResult:
     timings: Timings = field(default_factory=Timings)
     hotwords: List[str] = field(default_factory=list)
     is_aborted: bool = False
+    prompt: str = ""
 
 @dataclass
 class LLMDecodeResult:

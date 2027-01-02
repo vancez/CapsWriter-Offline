@@ -62,6 +62,7 @@ class QwenASREngine:
         self.ID_AUDIO_START = self.model.token_to_id("<|audio_start|>")
         self.ID_AUDIO_END = self.model.token_to_id("<|audio_end|>")
         self.ID_ASR_TEXT = self.model.token_to_id("<asr_text>")
+        self.last_prompt_text: str = ""
 
     def shutdown(self):
         if self.verbose: print("--- [QwenASR] 引擎已关闭 ---")
@@ -84,6 +85,11 @@ class QwenASREngine:
 
         # 3. 统计并拼接
         n_pre, n_aud, n_suf = len(prefix_tokens), audio_embd.shape[0], len(suffix_tokens)
+        self.last_prompt_text = (
+            f"<|im_start|>{prefix_str}<|im_end|>"
+            f"<|im_start|>user\n<|audio_start|><AUDIO: {n_aud} tokens><|audio_end|><|im_end|>"
+            f"<|im_start|>{suffix_head}<asr_text>{prefix_text}"
+        )
         total_embd = np.zeros((n_pre + n_aud + n_suf, self.model.n_embd), dtype=np.float32)
         
         total_embd[:n_pre] = self.embedding_table[prefix_tokens]

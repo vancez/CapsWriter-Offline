@@ -8,7 +8,9 @@ from . import llama, logger
 
 class PromptBuilder:
     """负责构建 LLM 的 Prompt Embeddings"""
-    
+
+    SUFFIX_PROMPT = "<|im_end|>\n<|im_start|>assistant\n"
+
     def __init__(self, vocab: any, embedding_table: np.ndarray):
         self.vocab = vocab
         self.embedding_table = embedding_table
@@ -46,7 +48,7 @@ class PromptBuilder:
         
         logger.debug(f"Generated Prompt:\n{'-'*40}\n{prefix_prompt}\n{'-'*40}")
         
-        suffix_prompt = "<|im_end|>\n<|im_start|>assistant\n"
+        suffix_prompt = self.SUFFIX_PROMPT
 
         # 转换为 embeddings
         prefix_tokens = llama.text_to_tokens(self.vocab, prefix_prompt)

@@ -76,7 +76,9 @@ class _CoreAudioSession:
         if not _WINDOWS:
             raise OSError('仅支持 Windows')
 
-        self._ole32 = ctypes.windll.ole32
+        # 使用独立 WinDLL 实例，避免污染全局 ctypes.windll.ole32 的 argtypes
+        # （否则会与 input_context.py 等同样调用 CoCreateInstance 的模块产生 _GUID 类型冲突）
+        self._ole32 = ctypes.WinDLL('ole32')
         self._ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
         self._ole32.CoInitializeEx.restype = ctypes.c_long
         self._ole32.CoUninitialize.argtypes = []

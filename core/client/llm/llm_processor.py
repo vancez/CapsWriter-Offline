@@ -8,6 +8,7 @@ LLM 处理引擎
 4. 统一的错误处理和包装
 5. 精确的生成时间统计（从第一个 token 开始）
 """
+import json
 import time
 import traceback
 from typing import Callable, Optional, Dict, Any, List, Tuple
@@ -203,6 +204,10 @@ class LLMProcessor:
             ollama_options['num_predict'] = role_config.max_tokens
         
         # 2. 发起请求
+        logger.debug(
+            f"[Ollama 请求参数] model={role_config.model}, options={json.dumps(ollama_options, ensure_ascii=False)}, "
+            f"think={role_config.enable_thinking}, messages_count={len(messages)}"
+        )
         stream = client.chat(
             model=role_config.model,
             messages=messages,
@@ -247,6 +252,10 @@ class LLMProcessor:
 
         if not role_config.enable_thinking:
             params['extra_body'] = {"thinking": {"type": "disabled"}}
+
+        log_params = {k: v for k, v in params.items() if k != 'messages'}
+        log_params['messages_count'] = len(messages)
+        logger.debug(f"[OpenAI 请求参数] {json.dumps(log_params, ensure_ascii=False)}")
 
         stream = client.chat.completions.create(**params)
 

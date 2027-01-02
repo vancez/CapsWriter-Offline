@@ -84,6 +84,7 @@ class QwenASREngine(BaseASREngine):
 
         # 5. 更新结果
         stream.result.text = res.text
+        stream.result.prompt = self.engine.last_prompt_text
         # Qwen 纯 ASR 模式下暂不支持 token 级时间戳，由 server_recognize 自动补齐
 
     def update_hotwords(self, hotwords: List[str]):

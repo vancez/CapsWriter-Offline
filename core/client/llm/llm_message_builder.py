@@ -16,9 +16,34 @@ from __future__ import annotations
 import json
 from typing import List, Dict, Optional, Tuple, Any
 
+from rich.markup import escape as rich_escape
+from core.client.state import console
 from .llm_role_config import RoleConfig
 from .llm_constants import estimate_tokens
 from . import logger
+
+
+def _sanitize_messages_for_log(messages: List[Dict]) -> List[Dict]:
+    """生成用于日志与控制台打印的消息副本，避免巨型 base64 图片刷屏"""
+    sanitized = []
+    for msg in messages:
+        content = msg.get('content')
+        if isinstance(content, list):
+            new_parts = []
+            for item in content:
+                if isinstance(item, dict) and item.get('type') == 'image_url':
+                    url = (item.get('image_url') or {}).get('url', '')
+                    if isinstance(url, str) and len(url) > 200:
+                        new_parts.append({
+                            'type': 'image_url',
+                            'image_url': {'url': f'<image_url: {len(url)} chars>'}
+                        })
+                        continue
+                new_parts.append(item)
+            sanitized.append({**msg, 'content': new_parts})
+        else:
+            sanitized.append(msg)
+    return sanitized
 
 
 class MessageBuilder:
@@ -130,8 +155,16 @@ class MessageBuilder:
         """打印调试信息（上下文统计和完整消息）"""
         try:
             # 计算上下文统计信息
+            def _extract_text(content) -> str:
+                if isinstance(content, list):
+                    return "\n".join(
+                        item.get('text', '') for item in content
+                        if isinstance(item, dict) and item.get('type') == 'text'
+                    )
+                return content if isinstance(content, str) else str(content)
+
             total_tokens = sum(
-                estimate_tokens(msg['content'])
+                estimate_tokens(_extract_text(msg.get('content', '')))
                 for msg in messages
             )
             history_count = len([m for m in messages if m['role'] in ['user', 'assistant']])
@@ -158,20 +191,25 @@ class MessageBuilder:
             # 1. 首先用 DEBUG 级别打印详细统计信息
             logger.debug("\n".join(debug_msg))
 
-            # 2. 只有最新的一条用户消息用 INFO 打印
-            last_msg = messages[-1]
-            content = last_msg.get('content', '')
-            if isinstance(content, list):
-                # 处理多模态格式，提取文本
-                content = "\n".join([item.get('text', '') for item in content if item.get('type') == 'text'])
+            # 2. 完整打印发给 LLM 的全部消息数据（含 system、历史、热词、输入框上下文、选区与用户输入）
+            display_role = role_name if role_name else '默认'
+            sanitized_messages = _sanitize_messages_for_log(messages)
+            full_messages_json = json.dumps(sanitized_messages, ensure_ascii=False, indent=2)
 
             info_msg = [
                 f"\n{'='*70}",
-                f"[LLM 请求] 角色: {role_name if role_name else '默认'}",
-                f"{content}",
+                f"[LLM 请求完整数据] 角色: {display_role} | 提供商: {role_config.provider} | 模型: {role_config.model}",
+                full_messages_json,
                 f"{'='*70}\n"
             ]
             logger.info("\n".join(info_msg))
+
+            indented_json = "\n".join(f"      {line}" for line in full_messages_json.splitlines())
+            console.print(
+                f"    模型输入[{rich_escape(display_role)}] "
+                f"({rich_escape(role_config.provider)}/{rich_escape(role_config.model)})：\n"
+                f"[dim]{rich_escape(indented_json)}[/dim]"
+            )
 
         except Exception as e:
             logger.error(f"消息日志输出失败: {e}")

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Optional
 import numpy as np
 import websockets
 
+from rich.markup import escape as rich_escape
 from config_client import ClientConfig as Config
 from core.client.state import console
 from core.client.audio.file_manager import AudioFileManager
@@ -64,7 +65,7 @@ class AudioRecorder:
 
     def _start_context_capture(self) -> None:
         """按下录音键时立即异步采集焦点输入框内容与光标（与 0.3s 阈值并行，零感知延迟）"""
-        need_text = bool(getattr(Config, 'auto_input_context', False))
+        need_text = bool(getattr(Config, 'auto_input_context', True))
         need_caret = bool(getattr(Config, 'status_toast', False))
         if not need_text and not need_caret:
             return
@@ -90,7 +91,7 @@ class AudioRecorder:
     def _merge_asr_context(manual_context: str, input_ctx: Optional[InputBoxContext]) -> str:
         """合并手动上下文与本次焦点输入框上下文（不修改 Config.context）"""
         manual = (manual_context or '').strip()
-        if not getattr(Config, 'auto_input_context', False) or input_ctx is None:
+        if not getattr(Config, 'auto_input_context', True) or input_ctx is None:
             return manual
 
         auto_part = input_ctx.format_for_asr(
@@ -122,7 +123,7 @@ class AudioRecorder:
                 self._ctx_task = None
 
         # Chromium 首次唤醒无障碍树时第一次查询可能返回空；经过 0.3s 阈值后再补采一次
-        need_text = bool(getattr(Config, 'auto_input_context', False))
+        need_text = bool(getattr(Config, 'auto_input_context', True))
         need_caret = bool(getattr(Config, 'status_toast', False))
         if (need_caret or need_text) and (
             snapshot is None
@@ -151,15 +152,24 @@ class AudioRecorder:
                 logger.debug(f"补采输入框上下文失败: {e}")
 
         self._input_ctx = snapshot
+        self._session_context = self._merge_asr_context(Config.context, snapshot)
         if snapshot is not None:
             self.state.register_input_context(self.task_id, snapshot)
             if snapshot.has_text:
-                logger.debug(
+                logger.info(
                     f"已采集输入框上下文 [source={snapshot.source}, proc={snapshot.process_name}, "
-                    f"before={len(snapshot.text_before)}, sel={len(snapshot.selected_text)}, "
-                    f"after={len(snapshot.text_after)}, caret={snapshot.caret_rect}]"
+                    f"cursor={snapshot.cursor_start}..{snapshot.cursor_end}, caret={snapshot.caret_rect}]\n"
+                    f"  光标前({len(snapshot.text_before)}): {snapshot.text_before!r}\n"
+                    f"  选中({len(snapshot.selected_text)}): {snapshot.selected_text!r}\n"
+                    f"  光标后({len(snapshot.text_after)}): {snapshot.text_after!r}"
                 )
-        self._session_context = self._merge_asr_context(Config.context, snapshot)
+            else:
+                logger.debug(
+                    f"未采集到输入框文本 [editable={snapshot.is_editable}, source={snapshot.source}, "
+                    f"proc={snapshot.process_name}, caret={snapshot.caret_rect}]"
+                )
+        if self._session_context:
+            logger.info(f"发送给 ASR 的上下文:\n{self._session_context}")
 
     def _start_mute(self) -> None:
         """聆听开始：按配置静音其他软件的声音"""
@@ -334,6 +344,14 @@ class AudioRecorder:
                     
                     console.print(f'任务标识：{self.task_id}')
                     console.print(f'    录音时长：{self._duration:.2f}s')
+                    if self._session_context:
+                        src_tag = ''
+                        if self._input_ctx and self._input_ctx.has_text:
+                            proc = self._input_ctx.process_name or 'unknown'
+                            src_tag = f' [{self._input_ctx.source}/{proc}]'
+                        console.print(
+                            f'    读取上下文{rich_escape(src_tag)}：[dim]{rich_escape(self._session_context)}[/dim]'
+                        )
                     logger.info(f"录音任务完成，任务ID: {self.task_id}, 时长: {self._duration:.2f}s")
                     
                     # 告诉服务端音频片段结束了
